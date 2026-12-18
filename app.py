@@ -54,7 +54,6 @@ st.set_page_config(
 # CONSTANTS
 # ----------------------------------------------------------------------------
 DB_PATH = os.getenv("BLOODCONNECT_DB", "bloodconnect.db")
-SEED_DEMO_DATA = True  # set False before real use; loads sample donors on empty DB
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 
 BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
@@ -124,6 +123,24 @@ def normalize_phone(raw):
     if re.fullmatch(r"3\d{9}", digits):
         digits = "0" + digits
     return digits if re.fullmatch(r"03\d{9}", digits) else None
+
+
+def looks_fake_phone(phone):
+    """True for obviously made-up numbers such as 03000000001 or 03123456789."""
+    tail = (phone or "")[2:]
+    if len(set(tail)) <= 3:
+        return True
+    return any(seq in tail for seq in ("1234567", "2345678", "3456789", "9876543", "0000000", "1111111"))
+
+
+FAKE_NAMES = {"test", "testing", "abc", "abcd", "xyz", "asdf", "qwerty", "demo", "fake", "name", "user", "admin"}
+
+
+def valid_person_name(name):
+    n = (name or "").strip()
+    if not re.fullmatch(r"[A-Za-z\u0600-\u06FF][A-Za-z\u0600-\u06FF .'\-]{2,59}", n):
+        return False
+    return n.lower() not in FAKE_NAMES
 
 
 def mask_phone(phone):
@@ -246,29 +263,11 @@ def init_db():
                          ("verify_hash", "TEXT"), ("verify_expires", "TEXT")):
             if col not in cols:
                 c.execute(f"ALTER TABLE admins ADD COLUMN {col} {ddl}")
-        count = c.execute("SELECT COUNT(*) FROM donors").fetchone()[0]
-        if SEED_DEMO_DATA and count == 0:
-            demo = [
-                ("Ahmed Raza", "B+", "Faisalabad", "Madina Town", "03000000001", "2025-09-12"),
-                ("Usman Tariq", "B+", "Faisalabad", "Peoples Colony", "03000000002", "2025-07-02"),
-                ("Hassan Ali", "O+", "Faisalabad", "Samanabad", "03000000003", None),
-                ("Bilal Ahmad", "A+", "Faisalabad", "D Ground", "03000000004", "2025-10-20"),
-                ("Zainab Fatima", "O-", "Faisalabad", "Jaranwala Road", "03000000005", "2025-06-15"),
-                ("Ayesha Khan", "AB+", "Lahore", "Gulberg", "03000000006", "2025-08-01"),
-                ("Hamza Sheikh", "B+", "Lahore", "Johar Town", "03000000007", None),
-                ("Fatima Noor", "A-", "Lahore", "DHA", "03000000008", "2025-05-30"),
-                ("Omar Farooq", "O+", "Karachi", "Gulshan-e-Iqbal", "03000000009", "2025-09-25"),
-                ("Sana Malik", "B-", "Karachi", "Clifton", "03000000010", "2025-04-18"),
-                ("Imran Qureshi", "A+", "Islamabad", "G-10", "03000000011", None),
-                ("Maryam Iqbal", "O+", "Islamabad", "F-8", "03000000012", "2025-08-14"),
-            ]
-            pin = hash_pin("1234")
-            for i, (n, bg, city, area, ph, ld) in enumerate(demo):
-                c.execute(
-                    "INSERT INTO donors(full_name,blood_group,city,area,phone,last_donation,available,"
-                    "consent_data,consent_contact,pin_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                    (n, bg, city, area, ph, ld, 0 if i == 9 else 1, 1, 0 if i % 4 == 3 else 1, pin, now_str()),
-                )
+        # Remove sample donors created by older versions of this app (real data only).
+        demo_phones = [f"0300000000{i}" for i in range(1, 10)] + ["03000000010", "03000000011", "03000000012"]
+        ph = ",".join("?" * len(demo_phones))
+        c.execute(f"DELETE FROM responses WHERE donor_id IN (SELECT id FROM donors WHERE phone IN ({ph}))", demo_phones)
+        c.execute(f"DELETE FROM donors WHERE phone IN ({ph})", demo_phones)
     return True
 
 
@@ -750,8 +749,8 @@ def page_request():
         errors = []
         phone = normalize_phone(contact)
         city = resolve_city(city_sel, city_other)
-        if len((name or "").strip()) < 3:
-            errors.append("Enter the patient or representative name.")
+        if not valid_person_name(name):
+            errors.append("Enter the real patient or representative name (letters only).")
         if not bg:
             errors.append("Select the required blood group.")
         if len((hospital or "").strip()) < 3:
@@ -759,7 +758,9 @@ def page_request():
         if not city:
             errors.append("Enter the city name.")
         if not phone:
-            errors.append("Enter a valid Pakistani mobile number, e.g. 03001234567.")
+            errors.append("Enter a valid Pakistani mobile number, e.g. 03XXXXXXXXX.")
+        elif looks_fake_phone(phone):
+            errors.append("This contact number looks invalid. Please enter a real number.")
         if not ok:
             errors.append("Please confirm that the information is correct.")
         if errors:
@@ -815,14 +816,16 @@ def page_donate():
         errors = []
         norm = normalize_phone(phone)
         city = resolve_city(city_sel, city_other)
-        if len((name or "").strip()) < 3:
-            errors.append("Enter your full name.")
+        if not valid_person_name(name):
+            errors.append("Enter your real full name (letters only).")
         if not bg:
             errors.append("Select your blood group.")
         if not city:
             errors.append("Enter your city.")
         if not norm:
-            errors.append("Enter a valid Pakistani mobile number, e.g. 03001234567.")
+            errors.append("Enter a valid Pakistani mobile number, e.g. 03XXXXXXXXX.")
+        elif looks_fake_phone(norm):
+            errors.append("This mobile number looks invalid. Please enter your real number.")
         if not re.fullmatch(r"\d{4,6}", pin or ""):
             errors.append("PIN must be 4 to 6 digits.")
         elif pin != pin2:
@@ -1018,16 +1021,16 @@ def execute_tool(name, raw_args, ctx):
             except (TypeError, ValueError):
                 units = 0
             problems = []
-            if len((args.get("patient_name") or "").strip()) < 3:
-                problems.append("patient_name")
+            if not valid_person_name(args.get("patient_name")):
+                problems.append("patient_name (real name, letters only)")
             if not bg:
                 problems.append("blood_group")
             if len((args.get("hospital") or "").strip()) < 3:
                 problems.append("hospital")
             if not (args.get("city") or "").strip():
                 problems.append("city")
-            if not phone:
-                problems.append("contact (must be a Pakistani mobile number like 03001234567)")
+            if not phone or looks_fake_phone(phone):
+                problems.append("contact (must be a real Pakistani mobile number like 03XXXXXXXXX)")
             if urgency not in URGENCY:
                 problems.append("urgency (Normal/Urgent/Critical)")
             if not 1 <= units <= 20:
