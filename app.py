@@ -385,7 +385,30 @@ CSS = """
 }
 html, body, .stApp{background:var(--bg) !important; font-family:"Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;}
 #MainMenu, footer{visibility:hidden;}
-[data-testid="stHeader"]{background:transparent;}
+[data-testid="stHeader"]{background:rgba(244,246,250,.94) !important; backdrop-filter:blur(8px);
+  border-bottom:1px solid #E5E7EB; min-height:3.4rem;}
+/* right-side toolbar (Deploy, ⋮ menu): dark and visible */
+[data-testid="stToolbar"] button, [data-testid="stMainMenu"] button, [data-testid="stAppDeployButton"] button{
+  color:#1F2937 !important; -webkit-text-fill-color:#1F2937 !important; border-radius:10px !important;}
+[data-testid="stToolbar"] button svg, [data-testid="stMainMenu"] button svg{fill:#1F2937 !important; color:#1F2937 !important;}
+[data-testid="stToolbar"] button:hover{background:#FDECEC !important;}
+/* "open menu" button shown when the sidebar is closed */
+[data-testid="stToolbar"] [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"] button,
+[data-testid="collapsedControl"] button, button[data-testid="stExpandSidebarButton"]{
+  background:linear-gradient(135deg,#D32F2F,#8E1B1B) !important; border:none !important; border-radius:12px !important;
+  padding:8px 16px 8px 12px !important; display:inline-flex !important; align-items:center; gap:8px;
+  box-shadow:0 6px 16px rgba(198,40,40,.35) !important; opacity:1 !important; cursor:pointer;}
+[data-testid="stToolbar"] [data-testid="stExpandSidebarButton"] *, [data-testid="stSidebarCollapsedControl"] button *,
+[data-testid="collapsedControl"] button *, button[data-testid="stExpandSidebarButton"] *{
+  color:#FFFFFF !important; fill:#FFFFFF !important; -webkit-text-fill-color:#FFFFFF !important; opacity:1 !important;}
+[data-testid="stExpandSidebarButton"]::after, [data-testid="stSidebarCollapsedControl"] button::after,
+[data-testid="collapsedControl"] button::after{
+  content:"Menu"; color:#FFFFFF; font-weight:800; font-size:.98rem; letter-spacing:.02em;}
+[data-testid="stExpandSidebarButton"]:hover, [data-testid="stSidebarCollapsedControl"] button:hover{filter:brightness(1.1);}
+/* close-menu button inside the red sidebar */
+[data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"]{
+  background:rgba(255,255,255,.16) !important; border-radius:10px !important;}
+[data-testid="stSidebarCollapseButton"] *{color:#FFFFFF !important; fill:#FFFFFF !important;}
 .block-container{padding-top:2rem; padding-bottom:3rem; max-width:1200px;}
 
 /* ---------- readable text in main area ---------- */
