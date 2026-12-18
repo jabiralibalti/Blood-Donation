@@ -408,7 +408,7 @@ html, body, .stApp{background:var(--bg) !important; font-family:"Segoe UI",syste
 [data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"]{
   background:rgba(255,255,255,.16) !important; border-radius:10px !important;}
 [data-testid="stSidebarCollapseButton"] *{color:#FFFFFF !important; fill:#FFFFFF !important;}
-.block-container{padding-top:2rem; padding-bottom:3rem; max-width:1200px;}
+.block-container, [data-testid="stMainBlockContainer"]{padding-top:5.5rem !important; padding-bottom:3rem; max-width:1200px;}
 
 /* ---------- readable text in main area ---------- */
 [data-testid="stMain"] :is(h1,h2,h3,h4,h5,h6,p,li,label,legend){color:var(--ink);}
@@ -466,6 +466,18 @@ button[data-baseweb="tab"] p{font-weight:600;}
 [data-testid="stAlert"]{border-radius:12px;}
 [data-testid="stChatMessage"]{background:var(--card); border:1px solid var(--line); border-radius:16px; padding:.8rem 1rem;}
 [data-testid="stChatInput"]{background:#FFFFFF; border-radius:14px;}
+
+/* ---------- success / error / warning / info messages: solid colour, WHITE text ---------- */
+[data-testid="stAlert"], [data-testid="stAlert"] [data-testid="stAlertContainer"]{
+  background:#1F2937 !important; border:none !important; border-radius:12px !important;}
+[data-testid="stAlert"]:has([data-testid*="Success" i]), [data-testid="stAlert"]:has([data-testid*="Success" i]) [data-testid="stAlertContainer"]{background:#15803D !important;}
+[data-testid="stAlert"]:has([data-testid*="Error" i]), [data-testid="stAlert"]:has([data-testid*="Error" i]) [data-testid="stAlertContainer"]{background:#B91C1C !important;}
+[data-testid="stAlert"]:has([data-testid*="Warning" i]), [data-testid="stAlert"]:has([data-testid*="Warning" i]) [data-testid="stAlertContainer"]{background:#B45309 !important;}
+[data-testid="stAlert"]:has([data-testid*="Info" i]), [data-testid="stAlert"]:has([data-testid*="Info" i]) [data-testid="stAlertContainer"]{background:#1D4ED8 !important;}
+[data-testid="stAlert"] *{color:#FFFFFF !important; -webkit-text-fill-color:#FFFFFF !important; fill:#FFFFFF !important;
+  font-weight:600;}
+[data-testid="stAlert"] a{text-decoration:underline;}
+[data-testid="stAlert"] code{background:rgba(255,255,255,.2) !important; padding:1px 6px; border-radius:6px;}
 
 /* ---------- AI chat answers: always dark text ---------- */
 [data-testid="stChatMessage"], [data-testid="stChatMessageContent"],
