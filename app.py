@@ -298,18 +298,19 @@ def login_donor(phone, pin):
     return None
 
 
-def search_donors_db(blood_group, city, area="", include_compatible=False, limit=30):
+def search_donors_db(blood_group, city="", area="", include_compatible=False, limit=30):
     groups = donor_groups_for(blood_group, include_compatible)
     ph = ",".join("?" * len(groups))
-    found = rows(
-        f"SELECT * FROM donors WHERE available=1 AND consent_data=1 "
-        f"AND blood_group IN ({ph}) AND LOWER(city)=LOWER(?)",
-        (*groups, city.strip()),
-    )
+    sql = f"SELECT * FROM donors WHERE available=1 AND consent_data=1 AND blood_group IN ({ph})"
+    params = list(groups)
+    if (city or "").strip():
+        sql += " AND LOWER(city)=LOWER(?)"
+        params.append(city.strip())
+    found = rows(sql, tuple(params))
     area_l = (area or "").strip().lower()
     for d in found:
         d["same_area"] = bool(area_l and area_l in (d["area"] or "").lower())
-    found.sort(key=lambda d: (not d["same_area"], d["blood_group"] != blood_group, d["full_name"]))
+    found.sort(key=lambda d: (not d["same_area"], d["blood_group"] != blood_group, d["city"], d["full_name"]))
     return found[:limit]
 
 
@@ -822,37 +823,58 @@ def page_donate():
 
 
 def page_find():
-    page_header("🔍", "Find Donors", "Search available donors by blood group, city and area.")
-    with st.form("find_form"):
-        c1, c2, c3 = st.columns(3)
-        bg = c1.selectbox("Blood group *", BLOOD_GROUPS, index=None, placeholder="Select blood group")
-        city_sel = c2.selectbox("City *", CITIES, index=0)
-        city_other = c3.text_input("If city is 'Other'", placeholder="City name")
-        c4, c5 = st.columns(2)
-        area = c4.text_input("Area (optional)", placeholder="Prioritise donors from this area")
-        rid_in = c5.text_input("Request ID (to view contacts)", placeholder="BC-XXXXXX",
-                               help="Contact numbers are shown only with a valid, open Request ID.")
-        inc = st.checkbox("Include compatible blood groups (must be verified by a blood bank)")
-        go_btn = st.form_submit_button("Search donors", type="primary")
+    page_header("🔍", "Find Donors", "Choose a blood group and see matching available donors right away.")
+    known = {r["city"] for r in rows("SELECT DISTINCT city FROM donors")}
+    city_list = ["All cities"] + sorted(known | {c for c in CITIES if c != "Other"})
+    c1, c2, c3 = st.columns(3)
+    bg = c1.selectbox("Blood group *", BLOOD_GROUPS, index=None, placeholder="Select blood group", key="find_bg")
+    city_sel = c2.selectbox("City", city_list, key="find_city")
+    area = c3.text_input("Area (optional)", placeholder="Show donors from this area first", key="find_area")
+    c4, c5 = st.columns([2, 2])
+    rid_in = c4.text_input("Request ID (to view contact numbers)", placeholder="BC-XXXXXX", key="find_rid",
+                           help="Contact numbers are shown only with a valid, open Request ID.")
+    c5.write("")
+    inc = c5.checkbox("Include compatible blood groups (verify at a blood bank)", key="find_inc")
 
-    if go_btn:
-        city = resolve_city(city_sel, city_other)
-        if not bg or not city:
-            st.error("Select a blood group and city.")
-        else:
-            req = get_request(rid_in) if rid_in.strip() else None
-            reveal = bool(req and req["status"] in ACTIVE_STATUSES)
-            if rid_in.strip() and not req:
-                st.warning("Request ID not found. Contact numbers will stay hidden.")
-            elif req and not reveal:
-                st.warning("This request is closed. Contact numbers will stay hidden.")
-            donors = search_donors_db(bg, city, area, inc)
-            st.markdown(f"### {len(donors)} donor(s) found")
-            if donors:
-                st.markdown(donor_cards_html(donors, reveal, bg), unsafe_allow_html=True)
-            else:
-                st.info("No available donors match your search. Try compatible groups, a nearby city, "
-                        "or contact hospitals and blood banks directly.")
+    if not bg:
+        s = get_stats()
+        chips = "".join(
+            f'<span class="badge b-info">{g}: {n}</span>' for g, n in s["groups"].items())
+        st.info("Select a blood group above and the matching donors will appear here.")
+        st.markdown(f'<div><b>Registered donors by blood group</b><br>{chips}</div>', unsafe_allow_html=True)
+        note_box()
+        return
+
+    city = "" if city_sel == "All cities" else city_sel
+    req = get_request(rid_in) if rid_in.strip() else None
+    reveal = bool(req and req["status"] in ACTIVE_STATUSES)
+    if rid_in.strip() and not req:
+        st.warning("Request ID not found. Contact numbers will stay hidden.")
+    elif req and not reveal:
+        st.warning("This request is closed. Contact numbers will stay hidden.")
+
+    donors = search_donors_db(bg, city, area, inc, limit=60)
+    exact = [d for d in donors if d["blood_group"] == bg]
+    where = f" in {city}" if city else " across Pakistan"
+    cols = st.columns(3)
+    for col, (icon, label, val) in zip(cols, [
+        ("🩸", f"{bg} donors found", len(exact)),
+        ("📍", "Cities covered", len({d["city"] for d in donors})),
+        ("🔁", "Compatible group donors", len(donors) - len(exact)),
+    ]):
+        col.markdown(f'<div class="mcard"><div class="ic">{icon}</div><div><div class="val">{val}</div>'
+                     f'<div class="lbl">{label}</div></div></div>', unsafe_allow_html=True)
+    st.write("")
+    if donors:
+        st.markdown(f"### Available donors{where}")
+        st.markdown(donor_cards_html(donors, reveal, bg), unsafe_allow_html=True)
+        if not reveal:
+            st.markdown('<div class="note"><b>Contact numbers:</b> enter your <b>Request ID</b> above to view the '
+                        'phone numbers of donors who agreed to share them. No Request ID yet? Use '
+                        '<b>Request Blood</b> in the sidebar.</div>', unsafe_allow_html=True)
+    else:
+        st.info(f"No available {bg} donors{where} right now. Try **All cities**, tick compatible groups, "
+                "or contact hospitals and blood banks directly.")
     note_box()
 
 
