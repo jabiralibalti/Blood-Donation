@@ -6,7 +6,7 @@ Stack: Python, Streamlit, Groq API (tool calling), SQLite, Pandas
 Run locally:   streamlit run app.py
 Secrets (Streamlit Cloud -> App settings -> Secrets, or .streamlit/secrets.toml):
     GROQ_API_KEY   = "gsk_..."
-    ADMIN_PASSWORD = "choose-a-strong-password"
+    ADMIN_SIGNUP_CODE = "choose-a-secret-invite-code"   # needed to create admin accounts
     # optional: GROQ_MODEL = "llama-3.3-70b-versatile"
 """
 
@@ -214,6 +214,13 @@ def init_db():
                 created_at TEXT,
                 updated_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS admins (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT NOT NULL UNIQUE,
+                full_name TEXT NOT NULL,
+                pw_hash TEXT NOT NULL,
+                created_at TEXT
+            );
             CREATE TABLE IF NOT EXISTS responses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 request_id TEXT NOT NULL,
@@ -370,18 +377,36 @@ html, body, .stApp{background:var(--bg) !important; font-family:"Segoe UI",syste
 [data-testid="stMain"] [data-testid="stCaptionContainer"] *{color:var(--muted) !important;}
 [data-testid="stMain"] h3{font-weight:800; letter-spacing:-.01em;}
 
-/* ---------- inputs ---------- */
-[data-baseweb="input"], [data-baseweb="base-input"], [data-baseweb="textarea"], [data-baseweb="select"] > div{
-  background:#FFFFFF !important; border-radius:10px !important;}
-[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div{border:1px solid #CBD5E1 !important;}
-[data-baseweb="input"]:focus-within, [data-baseweb="textarea"]:focus-within, [data-baseweb="select"] > div:focus-within{
-  border-color:var(--red) !important; box-shadow:0 0 0 3px rgba(198,40,40,.15) !important;}
-[data-baseweb="input"] input, [data-baseweb="textarea"] textarea, textarea, input,
-[data-baseweb="select"] div, [data-baseweb="select"] span{color:#111827 !important; -webkit-text-fill-color:#111827 !important;}
-input::placeholder, textarea::placeholder{color:#6B7280 !important; -webkit-text-fill-color:#6B7280 !important;}
-[data-baseweb="popover"] > div, [data-baseweb="menu"], ul[role="listbox"]{background:#FFFFFF !important;}
-li[role="option"], li[role="option"] *{color:#111827 !important;}
-li[role="option"]:hover, li[aria-selected="true"]{background:#FDECEC !important;}
+/* ---------- inputs: dark fields, WHITE text ---------- */
+div[data-baseweb="input"], div[data-baseweb="base-input"], div[data-baseweb="textarea"],
+div[data-baseweb="select"] > div, div[data-baseweb="datepicker"]{
+  background:#1F2937 !important; border-radius:10px !important;}
+div[data-baseweb="input"], div[data-baseweb="textarea"], div[data-baseweb="select"] > div{
+  border:1px solid #374151 !important;}
+div[data-baseweb="input"]:focus-within, div[data-baseweb="textarea"]:focus-within,
+div[data-baseweb="select"] > div:focus-within{
+  border-color:#EF4444 !important; box-shadow:0 0 0 3px rgba(239,68,68,.25) !important;}
+[data-testid="stTextInput"] input, [data-testid="stNumberInput"] input, [data-testid="stTextArea"] textarea,
+[data-testid="stDateInput"] input, [data-testid="stSelectbox"] input, [data-testid="stChatInput"] textarea,
+input:not([type="checkbox"]):not([type="radio"]), textarea{
+  background:#1F2937 !important; color:#FFFFFF !important; -webkit-text-fill-color:#FFFFFF !important;
+  caret-color:#FFFFFF !important; opacity:1 !important;}
+input:-webkit-autofill{-webkit-box-shadow:0 0 0 1000px #1F2937 inset !important; -webkit-text-fill-color:#FFFFFF !important;}
+input::placeholder, textarea::placeholder{color:#9CA3AF !important; -webkit-text-fill-color:#9CA3AF !important;}
+[data-testid="stSelectbox"] div[data-baseweb="select"] *{color:#FFFFFF !important; -webkit-text-fill-color:#FFFFFF !important;}
+[data-testid="stSelectbox"] svg, [data-testid="stTextInput"] button svg, [data-testid="stNumberInput"] button svg,
+[data-testid="stDateInput"] svg{fill:#FFFFFF !important; color:#FFFFFF !important;}
+[data-testid="stNumberInputStepDown"], [data-testid="stNumberInputStepUp"]{background:#374151 !important;}
+[data-testid="stTextInput"] button, [data-testid="stTextInput"] button:hover{background:transparent !important;}
+div[data-baseweb="popover"], div[data-baseweb="popover"] > div, div[data-baseweb="menu"], ul[role="listbox"],
+div[data-baseweb="calendar"]{background:#1F2937 !important; color:#FFFFFF !important;}
+li[role="option"], li[role="option"] *, div[data-baseweb="popover"] li{color:#FFFFFF !important; background:transparent;}
+li[role="option"]:hover, li[aria-selected="true"]{background:#B91C1C !important;}
+div[data-baseweb="calendar"] *{color:#FFFFFF !important;}
+[data-testid="stChatInput"], [data-testid="stChatInput"] > div, [data-testid="stChatInput"] div[data-baseweb]{
+  background:#1F2937 !important; border-radius:14px !important;}
+[data-testid="stChatInput"] button svg{fill:#FFFFFF !important; color:#FFFFFF !important;}
+[data-testid="stBottom"], [data-testid="stBottom"] > div{background:#F4F6FA !important;}
 
 /* ---------- buttons (main) ---------- */
 [data-testid="stMain"] button[data-testid="stBaseButton-secondary"],
@@ -1204,32 +1229,101 @@ def page_portal():
 
 
 # ---------------------------- ADMIN -------------------------------------------
-def page_admin():
-    page_header("🛡️", "Admin Panel", "Manage donors and blood requests. Access is password protected.")
-    admin_pw = get_secret("ADMIN_PASSWORD")
-    using_default = not admin_pw
-    admin_pw = admin_pw or "admin123"
+ADMIN_USER_RE = re.compile(r"^[a-z0-9_]{3,30}$")
 
-    if not st.session_state.get("admin_ok"):
+
+def get_admin(username):
+    return one("SELECT * FROM admins WHERE username=?", ((username or "").strip().lower(),))
+
+
+def create_admin(username, full_name, password):
+    try:
+        with db() as c:
+            c.execute("INSERT INTO admins(username,full_name,pw_hash,created_at) VALUES (?,?,?,?)",
+                      (username, full_name, hash_pin(password), now_str()))
+        return None
+    except sqlite3.IntegrityError:
+        return "This username is already taken."
+
+
+def signup_code():
+    """Invite code needed to create an admin account (keeps strangers from becoming admins)."""
+    return str(get_secret("ADMIN_SIGNUP_CODE") or get_secret("ADMIN_PASSWORD") or "admin123")
+
+
+def admin_auth_view():
+    default_code = not (get_secret("ADMIN_SIGNUP_CODE") or get_secret("ADMIN_PASSWORD"))
+    tab_in, tab_up = st.tabs(["Log in", "Create admin account"])
+
+    with tab_in:
         with st.form("admin_login"):
-            pw = st.text_input("Admin password", type="password")
+            user = st.text_input("Username", placeholder="your admin username")
+            pw = st.text_input("Password", type="password")
             ok = st.form_submit_button("Log in", type="primary")
-        if using_default:
-            st.warning("No ADMIN_PASSWORD secret is set. The temporary password is `admin123`. Change it before deploying.")
         if ok:
             if st.session_state.get("admin_fail", 0) >= 5:
                 st.error("Too many failed attempts. Reload the page to try again.")
-            elif hmac.compare_digest(pw.encode(), str(admin_pw).encode()):
-                st.session_state.admin_ok = True
-                st.session_state.admin_fail = 0
-                st.rerun()
             else:
-                st.session_state.admin_fail = st.session_state.get("admin_fail", 0) + 1
-                st.error("Incorrect password.")
-        return
+                adm = get_admin(user)
+                if adm and verify_pin(pw, adm["pw_hash"]):
+                    st.session_state.admin_user = adm["username"]
+                    st.session_state.admin_fail = 0
+                    st.rerun()
+                else:
+                    st.session_state.admin_fail = st.session_state.get("admin_fail", 0) + 1
+                    st.error("Incorrect username or password.")
+        st.caption("No account yet? Open the **Create admin account** tab.")
 
-    if st.button("Log out", key="admin_logout"):
-        st.session_state.admin_ok = False
+    with tab_up:
+        with st.form("admin_signup"):
+            fname = st.text_input("Full name", placeholder="e.g. Jabir Ali")
+            uname = st.text_input("Username", placeholder="letters, numbers, underscore (3-30)")
+            pw1 = st.text_input("Password (min 8 characters)", type="password")
+            pw2 = st.text_input("Confirm password", type="password")
+            code = st.text_input("Admin invite code", type="password",
+                                 help="Set in Secrets as ADMIN_SIGNUP_CODE (or ADMIN_PASSWORD).")
+            create = st.form_submit_button("Create account", type="primary")
+        if default_code:
+            st.warning("No ADMIN_SIGNUP_CODE or ADMIN_PASSWORD secret is set, so the temporary invite code is "
+                       "`admin123`. Set a secret before deploying.")
+        if create:
+            errors = []
+            u = (uname or "").strip().lower()
+            if len((fname or "").strip()) < 3:
+                errors.append("Enter your full name.")
+            if not ADMIN_USER_RE.match(u):
+                errors.append("Username must be 3-30 characters: lowercase letters, numbers or underscore.")
+            if len(pw1 or "") < 8:
+                errors.append("Password must be at least 8 characters.")
+            elif pw1 != pw2:
+                errors.append("Passwords do not match.")
+            if not hmac.compare_digest((code or "").encode(), signup_code().encode()):
+                errors.append("Invalid admin invite code.")
+            if errors:
+                for msg in errors:
+                    st.error(msg)
+            else:
+                err = create_admin(u, fname.strip(), pw1)
+                if err:
+                    st.error(err)
+                else:
+                    st.success("Admin account created. Switch to the **Log in** tab and sign in.")
+
+
+def page_admin():
+    page_header("🛡️", "Admin Panel", "Manage donors and blood requests. Access is password protected.")
+    if not st.session_state.get("admin_user"):
+        admin_auth_view()
+        return
+    me = get_admin(st.session_state.admin_user)
+    if not me:
+        st.session_state.pop("admin_user", None)
+        st.rerun()
+    h1, h2 = st.columns([4, 1])
+    h1.markdown(f'<div class="reqbox"><div class="rt">Signed in as {e(me["full_name"])}</div>'
+                f'<div class="rm">Username: {e(me["username"])}</div></div>', unsafe_allow_html=True)
+    if h2.button("Log out", key="admin_logout"):
+        st.session_state.pop("admin_user", None)
         st.rerun()
 
     s = get_stats()
@@ -1240,7 +1334,7 @@ def page_admin():
         col.markdown(f'<div class="mcard"><div class="ic">{icon}</div><div><div class="val">{val}</div>'
                      f'<div class="lbl">{label}</div></div></div>', unsafe_allow_html=True)
     st.write("")
-    t1, t2, t3 = st.tabs(["Requests", "Donors", "Statistics"])
+    t1, t2, t3, t4 = st.tabs(["Requests", "Donors", "Statistics", "Admin accounts"])
 
     with t1:
         reqs = rows("SELECT * FROM requests ORDER BY flagged DESC, created_at DESC")
@@ -1308,6 +1402,45 @@ def page_admin():
             st.markdown("**Requests by status**")
             st.bar_chart(pd.DataFrame({"Requests": list(s["by_status"].values())}, index=list(s["by_status"].keys())),
                          color="#1E40AF", height=260)
+
+
+    with t4:
+        admins = rows("SELECT id, username, full_name, created_at FROM admins ORDER BY id")
+        st.dataframe(pd.DataFrame(admins).rename(columns={"id": "ID", "username": "Username",
+                                                          "full_name": "Full name", "created_at": "Created"}),
+                     hide_index=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            with st.form("admin_pw_form"):
+                st.markdown("**Change my password**")
+                cur = st.text_input("Current password", type="password")
+                n1 = st.text_input("New password (min 8 characters)", type="password")
+                n2 = st.text_input("Confirm new password", type="password")
+                chg = st.form_submit_button("Change password", type="primary")
+            if chg:
+                if not verify_pin(cur, me["pw_hash"]):
+                    st.error("Current password is incorrect.")
+                elif len(n1) < 8 or n1 != n2:
+                    st.error("New password must be at least 8 characters and match the confirmation.")
+                else:
+                    with db() as c:
+                        c.execute("UPDATE admins SET pw_hash=? WHERE id=?", (hash_pin(n1), me["id"]))
+                    st.success("Password changed.")
+        with c2:
+            others = [a for a in admins if a["id"] != me["id"]]
+            with st.form("admin_del_form"):
+                st.markdown("**Remove another admin**")
+                if others:
+                    target = st.selectbox("Admin", [f'{a["id"]} – {a["username"]}' for a in others])
+                else:
+                    target = None
+                    st.caption("No other admin accounts.")
+                rm = st.form_submit_button("Remove admin", disabled=not others)
+            if rm and target:
+                with db() as c:
+                    c.execute("DELETE FROM admins WHERE id=?", (int(target.split(" – ")[0]),))
+                st.rerun()
+
 
 
 # ----------------------------------------------------------------------------
