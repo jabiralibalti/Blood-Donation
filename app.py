@@ -1,11 +1,10 @@
 """
 BloodConnect AI – Pakistan
 AI-powered blood donation & donor matching platform
-Stack: Python, Streamlit, Groq API (tool calling), Supabase (PostgreSQL), Pandas
+Stack: Python, Streamlit, Groq API (tool calling), SQLite, Pandas
 
 Run locally:   streamlit run app.py
 Secrets (Streamlit Cloud -> App settings -> Secrets, or .streamlit/secrets.toml):
-    DATABASE_URL   = "postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require"
     GROQ_API_KEY   = "gsk_..."
     APP_URL        = "https://your-app-name.streamlit.app"   # used in the verification email link
     SMTP_HOST      = "smtp.gmail.com"
@@ -23,13 +22,12 @@ import os
 import re
 import secrets as pysecrets
 import smtplib
+import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 
 import pandas as pd
-import psycopg
-from psycopg.rows import dict_row
 import streamlit as st
 
 try:
@@ -55,6 +53,7 @@ st.set_page_config(
 # ----------------------------------------------------------------------------
 # CONSTANTS
 # ----------------------------------------------------------------------------
+DB_PATH = os.getenv("BLOODCONNECT_DB", "bloodconnect.db")
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 
 BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
@@ -179,53 +178,37 @@ def verify_pin(pin, stored):
 
 
 # ----------------------------------------------------------------------------
-# DATABASE (SUPABASE / POSTGRESQL)
+# DATABASE
 # ----------------------------------------------------------------------------
-def _db_url():
-    return get_secret("DATABASE_URL") or get_secret("SUPABASE_DB_URL") or ""
-
-
 @contextmanager
 def db():
-    url = _db_url()
-    if not url:
-        raise RuntimeError(
-            "DATABASE_URL is missing. Add your Supabase Postgres connection string to Streamlit Secrets."
-        )
-    conn = psycopg.connect(url, row_factory=dict_row, prepare_threshold=None)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
     try:
         yield conn
         conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
     finally:
         conn.close()
 
 
-def _q(sql):
-    """Convert SQLite-style ? placeholders to PostgreSQL %s placeholders."""
-    return sql.replace("?", "%s")
-
-
 def rows(sql, params=()):
     with db() as c:
-        return [dict(r) for r in c.execute(_q(sql), params).fetchall()]
+        return [dict(r) for r in c.execute(sql, params).fetchall()]
 
 
 def one(sql, params=()):
     with db() as c:
-        r = c.execute(_q(sql), params).fetchone()
+        r = c.execute(sql, params).fetchone()
         return dict(r) if r else None
 
 
 @st.cache_resource
 def init_db():
     with db() as c:
-        c.execute(
+        c.executescript(
             """
             CREATE TABLE IF NOT EXISTS donors (
-                id BIGSERIAL PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 full_name TEXT NOT NULL,
                 blood_group TEXT NOT NULL,
                 city TEXT NOT NULL,
@@ -237,11 +220,7 @@ def init_db():
                 consent_contact INTEGER NOT NULL DEFAULT 0,
                 pin_hash TEXT,
                 created_at TEXT
-            )
-            """
-        )
-        c.execute(
-            """
+            );
             CREATE TABLE IF NOT EXISTS requests (
                 request_id TEXT PRIMARY KEY,
                 patient_name TEXT NOT NULL,
@@ -257,13 +236,9 @@ def init_db():
                 flagged INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT,
                 updated_at TEXT
-            )
-            """
-        )
-        c.execute(
-            """
+            );
             CREATE TABLE IF NOT EXISTS admins (
-                id BIGSERIAL PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT NOT NULL UNIQUE,
                 full_name TEXT NOT NULL,
                 pw_hash TEXT NOT NULL,
@@ -272,36 +247,26 @@ def init_db():
                 verified INTEGER NOT NULL DEFAULT 1,
                 verify_hash TEXT,
                 verify_expires TEXT
-            )
-            """
-        )
-        c.execute(
-            """
+            );
             CREATE TABLE IF NOT EXISTS responses (
-                id BIGSERIAL PRIMARY KEY,
-                request_id TEXT NOT NULL REFERENCES requests(request_id) ON DELETE CASCADE,
-                donor_id BIGINT NOT NULL REFERENCES donors(id) ON DELETE CASCADE,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL,
+                donor_id INTEGER NOT NULL,
                 response TEXT NOT NULL,
                 created_at TEXT,
                 UNIQUE(request_id, donor_id)
-            )
+            );
             """
         )
-        for col, ddl in (
-            ("email", "TEXT"),
-            ("verified", "INTEGER NOT NULL DEFAULT 1"),
-            ("verify_hash", "TEXT"),
-            ("verify_expires", "TEXT"),
-        ):
-            c.execute(f"ALTER TABLE admins ADD COLUMN IF NOT EXISTS {col} {ddl}")
-
+        cols = {r[1] for r in c.execute("PRAGMA table_info(admins)")}
+        for col, ddl in (("email", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 1"),
+                         ("verify_hash", "TEXT"), ("verify_expires", "TEXT")):
+            if col not in cols:
+                c.execute(f"ALTER TABLE admins ADD COLUMN {col} {ddl}")
         # Remove sample donors created by older versions of this app (real data only).
         demo_phones = [f"0300000000{i}" for i in range(1, 10)] + ["03000000010", "03000000011", "03000000012"]
-        ph = ",".join(["%s"] * len(demo_phones))
-        c.execute(
-            f"DELETE FROM responses WHERE donor_id IN (SELECT id FROM donors WHERE phone IN ({ph}))",
-            demo_phones,
-        )
+        ph = ",".join("?" * len(demo_phones))
+        c.execute(f"DELETE FROM responses WHERE donor_id IN (SELECT id FROM donors WHERE phone IN ({ph}))", demo_phones)
         c.execute(f"DELETE FROM donors WHERE phone IN ({ph})", demo_phones)
     return True
 
@@ -310,17 +275,14 @@ def init_db():
 def register_donor(name, bg, city, area, phone, last_donation, available, consent_contact, pin):
     try:
         with db() as c:
-            row = c.execute(
+            cur = c.execute(
                 "INSERT INTO donors(full_name,blood_group,city,area,phone,last_donation,available,"
-                "consent_data,consent_contact,pin_hash,created_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-                (
-                    name, bg, city, area, phone, last_donation, int(available), 1,
-                    int(consent_contact), hash_pin(pin), now_str(),
-                ),
-            ).fetchone()
-            return row["id"], None
-    except psycopg.errors.UniqueViolation:
+                "consent_data,consent_contact,pin_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (name, bg, city, area, phone, last_donation, int(available), 1,
+                 int(consent_contact), hash_pin(pin), now_str()),
+            )
+            return cur.lastrowid, None
+    except sqlite3.IntegrityError:
         return None, "This mobile number is already registered as a donor."
 
 
@@ -337,7 +299,7 @@ def login_donor(phone, pin):
 
 def search_donors_db(blood_group, city="", area="", include_compatible=False, limit=30):
     groups = donor_groups_for(blood_group, include_compatible)
-    ph = ",".join(["?"] * len(groups))
+    ph = ",".join("?" * len(groups))
     sql = f"SELECT * FROM donors WHERE available=1 AND consent_data=1 AND blood_group IN ({ph})"
     params = list(groups)
     if (city or "").strip():
@@ -356,18 +318,17 @@ def create_request(name, bg, hospital, city, area, units, urgency, contact, note
     with db() as c:
         while True:
             rid = "BC-" + pysecrets.token_hex(3).upper()
-            if not c.execute("SELECT 1 FROM requests WHERE request_id=%s", (rid,)).fetchone():
+            if not c.execute("SELECT 1 FROM requests WHERE request_id=?", (rid,)).fetchone():
                 break
         repeat = c.execute(
-            "SELECT COUNT(*) AS n FROM requests WHERE contact=%s AND status IN ('Pending','Donor Contacted','Accepted')",
+            "SELECT COUNT(*) FROM requests WHERE contact=? AND status IN ('Pending','Donor Contacted','Accepted')",
             (contact,),
-        ).fetchone()["n"]
+        ).fetchone()[0]
         flagged = 1 if (units > 6 or repeat >= 3) else 0  # simple suspicious-request rule
         ts = now_str()
         c.execute(
             "INSERT INTO requests(request_id,patient_name,blood_group,hospital,city,area,units,urgency,"
-            "contact,notes,status,flagged,created_at,updated_at) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            "contact,notes,status,flagged,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (rid, name, bg, hospital, city, area, units, urgency, contact, notes, "Pending", flagged, ts, ts),
         )
     return rid
@@ -379,22 +340,18 @@ def get_request(rid):
 
 def set_request_status(rid, status):
     with db() as c:
-        c.execute(
-            "UPDATE requests SET status=%s, updated_at=%s WHERE request_id=%s",
-            (status, now_str(), rid),
-        )
+        c.execute("UPDATE requests SET status=?, updated_at=? WHERE request_id=?", (status, now_str(), rid))
 
 
 def respond_to_request(rid, donor_id, response):
     with db() as c:
         c.execute(
-            "INSERT INTO responses(request_id,donor_id,response,created_at) VALUES (%s,%s,%s,%s) "
-            "ON CONFLICT (request_id, donor_id) DO UPDATE SET response=EXCLUDED.response, created_at=EXCLUDED.created_at",
+            "INSERT OR REPLACE INTO responses(request_id,donor_id,response,created_at) VALUES (?,?,?,?)",
             (rid, donor_id, response, now_str()),
         )
         if response == "Accepted":
             c.execute(
-                "UPDATE requests SET status='Accepted', updated_at=%s WHERE request_id=%s "
+                "UPDATE requests SET status='Accepted', updated_at=? WHERE request_id=? "
                 "AND status IN ('Pending','Donor Contacted')",
                 (now_str(), rid),
             )
@@ -402,20 +359,14 @@ def respond_to_request(rid, donor_id, response):
 
 def get_stats():
     with db() as c:
-        total = c.execute("SELECT COUNT(*) AS n FROM donors").fetchone()["n"]
-        avail = c.execute("SELECT COUNT(*) AS n FROM donors WHERE available=1").fetchone()["n"]
+        total = c.execute("SELECT COUNT(*) FROM donors").fetchone()[0]
+        avail = c.execute("SELECT COUNT(*) FROM donors WHERE available=1").fetchone()[0]
         active = c.execute(
-            "SELECT COUNT(*) AS n FROM requests WHERE status IN ('Pending','Donor Contacted','Accepted')"
-        ).fetchone()["n"]
-        done = c.execute("SELECT COUNT(*) AS n FROM requests WHERE status='Completed'").fetchone()["n"]
-        groups = {
-            r["blood_group"]: r["n"]
-            for r in c.execute("SELECT blood_group, COUNT(*) AS n FROM donors GROUP BY blood_group").fetchall()
-        }
-        by_status = {
-            r["status"]: r["n"]
-            for r in c.execute("SELECT status, COUNT(*) AS n FROM requests GROUP BY status").fetchall()
-        }
+            "SELECT COUNT(*) FROM requests WHERE status IN ('Pending','Donor Contacted','Accepted')"
+        ).fetchone()[0]
+        done = c.execute("SELECT COUNT(*) FROM requests WHERE status='Completed'").fetchone()[0]
+        groups = {r[0]: r[1] for r in c.execute("SELECT blood_group, COUNT(*) FROM donors GROUP BY blood_group")}
+        by_status = {r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM requests GROUP BY status")}
     return {
         "total": total, "available": avail, "active": active, "completed": done,
         "groups": {g: groups.get(g, 0) for g in BLOOD_GROUPS},
@@ -435,10 +386,12 @@ html, body, .stApp{background:var(--bg) !important; font-family:"Segoe UI",syste
 #MainMenu, footer{visibility:hidden;}
 [data-testid="stHeader"]{background:rgba(244,246,250,.94) !important; backdrop-filter:blur(8px);
   border-bottom:1px solid #E5E7EB; min-height:3.4rem;}
+/* right-side toolbar (Deploy, ⋮ menu): dark and visible */
 [data-testid="stToolbar"] button, [data-testid="stMainMenu"] button, [data-testid="stAppDeployButton"] button{
   color:#1F2937 !important; -webkit-text-fill-color:#1F2937 !important; border-radius:10px !important;}
 [data-testid="stToolbar"] button svg, [data-testid="stMainMenu"] button svg{fill:#1F2937 !important; color:#1F2937 !important;}
 [data-testid="stToolbar"] button:hover{background:#FDECEC !important;}
+/* "open menu" button shown when the sidebar is closed */
 [data-testid="stToolbar"] [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"] button,
 [data-testid="collapsedControl"] button, button[data-testid="stExpandSidebarButton"]{
   background:linear-gradient(135deg,#D32F2F,#8E1B1B) !important; border:none !important; border-radius:12px !important;
@@ -451,15 +404,18 @@ html, body, .stApp{background:var(--bg) !important; font-family:"Segoe UI",syste
 [data-testid="collapsedControl"] button::after{
   content:"Menu"; color:#FFFFFF; font-weight:800; font-size:.98rem; letter-spacing:.02em;}
 [data-testid="stExpandSidebarButton"]:hover, [data-testid="stSidebarCollapsedControl"] button:hover{filter:brightness(1.1);}
+/* close-menu button inside the red sidebar */
 [data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"]{
   background:rgba(255,255,255,.16) !important; border-radius:10px !important;}
 [data-testid="stSidebarCollapseButton"] *{color:#FFFFFF !important; fill:#FFFFFF !important;}
 .block-container, [data-testid="stMainBlockContainer"]{padding-top:5.5rem !important; padding-bottom:3rem; max-width:1200px;}
 
+/* ---------- readable text in main area ---------- */
 [data-testid="stMain"] :is(h1,h2,h3,h4,h5,h6,p,li,label,legend){color:var(--ink);}
 [data-testid="stMain"] [data-testid="stCaptionContainer"] *{color:var(--muted) !important;}
 [data-testid="stMain"] h3{font-weight:800; letter-spacing:-.01em;}
 
+/* ---------- inputs: dark fields, WHITE text ---------- */
 div[data-baseweb="input"], div[data-baseweb="base-input"], div[data-baseweb="textarea"],
 div[data-baseweb="select"] > div, div[data-baseweb="datepicker"]{
   background:#1F2937 !important; border-radius:10px !important;}
@@ -490,6 +446,7 @@ div[data-baseweb="calendar"] *{color:#FFFFFF !important;}
 [data-testid="stChatInput"] button svg{fill:#FFFFFF !important; color:#FFFFFF !important;}
 [data-testid="stBottom"], [data-testid="stBottom"] > div{background:#F4F6FA !important;}
 
+/* ---------- buttons (main) ---------- */
 [data-testid="stMain"] button[data-testid="stBaseButton-secondary"],
 [data-testid="stMain"] button[data-testid="stBaseButton-secondaryFormSubmit"]{
   background:#FFFFFF; border:1px solid #CBD5E1; border-radius:10px; font-weight:600;}
@@ -500,6 +457,7 @@ div[data-baseweb="calendar"] *{color:#FFFFFF !important;}
 [data-testid="stMain"] button[data-testid^="stBaseButton-primary"] p{color:#FFFFFF !important;}
 [data-testid="stMain"] button[data-testid^="stBaseButton-primary"]:hover{filter:brightness(1.06);}
 
+/* ---------- forms, tabs, expanders, alerts ---------- */
 [data-testid="stForm"]{background:var(--card); border:1px solid var(--line); border-radius:18px; padding:1.4rem 1.4rem .6rem;
   box-shadow:0 8px 24px rgba(17,24,39,.05);}
 button[data-baseweb="tab"] p{font-weight:600;}
@@ -509,6 +467,7 @@ button[data-baseweb="tab"] p{font-weight:600;}
 [data-testid="stChatMessage"]{background:var(--card); border:1px solid var(--line); border-radius:16px; padding:.8rem 1rem;}
 [data-testid="stChatInput"]{background:#FFFFFF; border-radius:14px;}
 
+/* ---------- success / error / warning / info messages: solid colour, WHITE text ---------- */
 [data-testid="stAlert"], [data-testid="stAlert"] [data-testid="stAlertContainer"]{
   background:#1F2937 !important; border:none !important; border-radius:12px !important;}
 [data-testid="stAlert"]:has([data-testid*="Success" i]), [data-testid="stAlert"]:has([data-testid*="Success" i]) [data-testid="stAlertContainer"]{background:#15803D !important;}
@@ -520,6 +479,7 @@ button[data-baseweb="tab"] p{font-weight:600;}
 [data-testid="stAlert"] a{text-decoration:underline;}
 [data-testid="stAlert"] code{background:rgba(255,255,255,.2) !important; padding:1px 6px; border-radius:6px;}
 
+/* ---------- AI chat answers: always dark text ---------- */
 [data-testid="stChatMessage"], [data-testid="stChatMessageContent"],
 [data-testid="stChatMessage"] :is(p, li, span, div, strong, em, b, i, h1, h2, h3, h4, h5, h6, td, th, label){
   color:#111827 !important; -webkit-text-fill-color:#111827 !important;}
@@ -528,6 +488,7 @@ button[data-baseweb="tab"] p{font-weight:600;}
 [data-testid="stChatMessage"] pre{background:#F3F4F6 !important;}
 [data-testid="stChatMessage"] pre *{color:#111827 !important;}
 
+/* ---------- hero ---------- */
 .hero{background:linear-gradient(120deg,#7F1D1D 0%,#B91C1C 55%,#DC2626 100%); border-radius:22px; padding:34px 38px;
   margin-bottom:22px; box-shadow:0 14px 34px rgba(153,27,27,.28); position:relative; overflow:hidden;}
 .hero:after{content:"🩸"; position:absolute; right:30px; top:10px; font-size:140px; opacity:.13;}
@@ -543,6 +504,7 @@ button[data-baseweb="tab"] p{font-weight:600;}
 .page-head .ph-t{font-size:1.65rem; font-weight:800; color:#111827 !important; letter-spacing:-.015em; line-height:1.2;}
 .page-head .ph-s{font-size:.98rem; color:#4B5563 !important; margin-top:2px;}
 
+/* ---------- cards ---------- */
 .mcard{background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px 20px;
   box-shadow:0 6px 18px rgba(17,24,39,.05); display:flex; align-items:center; gap:14px;}
 .mcard .ic{width:50px; height:50px; border-radius:14px; background:var(--soft); display:flex; align-items:center;
@@ -596,6 +558,7 @@ button[data-baseweb="tab"] p{font-weight:600;}
 .timeline .tl{font-size:.85rem; margin-top:8px; color:#4B5563 !important; font-weight:600;}
 .timeline .tstep.done .tl{color:#111827 !important;}
 
+/* ---------- sidebar ---------- */
 [data-testid="stSidebar"]{background:linear-gradient(185deg,#6B1414 0%,#9B1C1C 48%,#7F1D1D 100%);}
 [data-testid="stSidebar"] > div{padding-top:.5rem;}
 [data-testid="stSidebar"] :is(p,span,div,label,h1,h2,h3){color:#FFFFFF;}
@@ -619,6 +582,7 @@ button[data-baseweb="tab"] p{font-weight:600;}
   padding:.6rem 1rem; min-height:46px; box-shadow:0 6px 16px rgba(0,0,0,.22) !important;}
 [data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] p{color:#991B1B !important; font-weight:800; font-size:.98rem;}
 
+/* two quick-action buttons */
 [data-testid="stSidebar"] .st-key-cta_request button{
   background:#FFFFFF !important; border:none !important; min-height:54px; justify-content:center;
   box-shadow:0 8px 20px rgba(0,0,0,.28) !important;}
@@ -1098,7 +1062,7 @@ def execute_tool(name, raw_args, ctx):
             req = get_request(args.get("request_id", ""))
             if not req:
                 return {"found": False, "message": "No request found with this ID."}
-            accepted = one("SELECT COUNT(*) AS n FROM responses WHERE request_id=? AND response='Accepted'",
+            accepted = one("SELECT COUNT(*) n FROM responses WHERE request_id=? AND response='Accepted'",
                            (req["request_id"],))["n"]
             return {"found": True, "request_id": req["request_id"], "status": req["status"],
                     "blood_group": req["blood_group"], "hospital": req["hospital"], "city": req["city"],
@@ -1242,8 +1206,7 @@ def page_track():
     if not req:
         st.error("No request found with this ID. Please check it and try again.")
         return
-    accepted = one("SELECT COUNT(*) AS n FROM responses WHERE request_id=? AND response='Accepted'",
-                   (req["request_id"],))["n"]
+    accepted = one("SELECT COUNT(*) n FROM responses WHERE request_id=? AND response='Accepted'", (req["request_id"],))["n"]
     st.markdown(request_box_html(req, show_contact=True), unsafe_allow_html=True)
     st.markdown(status_timeline(req["status"]), unsafe_allow_html=True)
     if accepted:
@@ -1302,7 +1265,7 @@ def page_portal():
     tab1, tab2 = st.tabs(["Requests for me", "My profile"])
     with tab1:
         recipients = [r for r, can in RECIPIENT_CAN_RECEIVE_FROM.items() if donor["blood_group"] in can]
-        ph = ",".join(["?"] * len(recipients))
+        ph = ",".join("?" * len(recipients))
         open_reqs = rows(
             f"SELECT * FROM requests WHERE status IN ('Pending','Donor Contacted') AND blood_group IN ({ph}) "
             f"AND LOWER(city)=LOWER(?) ORDER BY created_at DESC",
@@ -1346,10 +1309,8 @@ def page_portal():
             save = st.form_submit_button("Save profile", type="primary")
         if save:
             with db() as c:
-                c.execute(
-                    "UPDATE donors SET area=%s, last_donation=%s, available=%s, consent_contact=%s WHERE id=%s",
-                    (area.strip(), last.isoformat() if last else None, int(avail), int(cc), donor["id"]),
-                )
+                c.execute("UPDATE donors SET area=?, last_donation=?, available=?, consent_contact=? WHERE id=?",
+                          (area.strip(), last.isoformat() if last else None, int(avail), int(cc), donor["id"]))
             st.success("Profile updated.")
             st.rerun()
         with st.expander("Delete my donor profile"):
@@ -1357,8 +1318,8 @@ def page_portal():
             sure = st.checkbox("I understand and want to delete my profile", key="del_sure")
             if st.button("Delete my profile", key="del_btn", disabled=not sure):
                 with db() as c:
-                    c.execute("DELETE FROM responses WHERE donor_id=%s", (donor["id"],))
-                    c.execute("DELETE FROM donors WHERE id=%s", (donor["id"],))
+                    c.execute("DELETE FROM responses WHERE donor_id=?", (donor["id"],))
+                    c.execute("DELETE FROM donors WHERE id=?", (donor["id"],))
                 st.session_state.pop("donor_id", None)
                 st.rerun()
 
@@ -1461,23 +1422,19 @@ def _new_token():
 def start_admin_verification(email, full_name, username, password):
     """Create a pending admin account and email a verification link. Returns an error string or None."""
     with db() as c:
-        taken = c.execute(
-            "SELECT 1 FROM admins WHERE verified=1 AND (username=%s OR email=%s)",
-            (username, email),
-        ).fetchone()
+        taken = c.execute("SELECT 1 FROM admins WHERE verified=1 AND (username=? OR email=?)",
+                          (username, email)).fetchone()
         if taken:
             return "This username or email is already registered. Try logging in instead."
-        c.execute("DELETE FROM admins WHERE verified=0 AND (username=%s OR email=%s)", (username, email))
+        c.execute("DELETE FROM admins WHERE verified=0 AND (username=? OR email=?)", (username, email))
         token, token_hash, expires = _new_token()
-        c.execute(
-            "INSERT INTO admins(username,full_name,pw_hash,created_at,email,verified,verify_hash,verify_expires) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-            (username, full_name, hash_pin(password), now_str(), email, 0, token_hash, expires),
-        )
+        c.execute("INSERT INTO admins(username,full_name,pw_hash,created_at,email,verified,verify_hash,verify_expires) "
+                  "VALUES (?,?,?,?,?,?,?,?)",
+                  (username, full_name, hash_pin(password), now_str(), email, 0, token_hash, expires))
     err = send_verification_email(email, full_name, token)
     if err:
         with db() as c:
-            c.execute("DELETE FROM admins WHERE username=%s AND verified=0", (username,))
+            c.execute("DELETE FROM admins WHERE username=? AND verified=0", (username,))
     return err
 
 
@@ -1487,10 +1444,7 @@ def resend_verification(username):
         return "No pending account found."
     token, token_hash, expires = _new_token()
     with db() as c:
-        c.execute(
-            "UPDATE admins SET verify_hash=%s, verify_expires=%s WHERE id=%s",
-            (token_hash, expires, adm["id"]),
-        )
+        c.execute("UPDATE admins SET verify_hash=?, verify_expires=? WHERE id=?", (token_hash, expires, adm["id"]))
     return send_verification_email(adm["email"], adm["full_name"], token)
 
 
@@ -1505,7 +1459,7 @@ def verify_admin_token(token):
     if (adm["verify_expires"] or "") < now_dt().strftime(TS_FMT):
         return "expired", adm
     with db() as c:
-        c.execute("UPDATE admins SET verified=1 WHERE id=%s", (adm["id"],))
+        c.execute("UPDATE admins SET verified=1 WHERE id=?", (adm["id"],))
     return "ok", adm
 
 
@@ -1555,7 +1509,7 @@ def verification_status():
         st.error(err) if err else st.success("Verification email sent again.")
     if c2.button("Use another email", key="cancel_signup"):
         with db() as c:
-            c.execute("DELETE FROM admins WHERE username=%s AND verified=0", (uname,))
+            c.execute("DELETE FROM admins WHERE username=? AND verified=0", (uname,))
         st.session_state.pop("pending_admin", None)
         st.rerun()
 
@@ -1680,6 +1634,7 @@ def page_admin():
     st.write("")
     t1, t2, t3, t4 = st.tabs(["Blood requests", "Donors", "Statistics", "Admin team"])
 
+    # ---------------- requests ----------------
     with t1:
         f1, f2, f3 = st.columns([1.2, 1.2, 2])
         f_status = f1.selectbox("Status", ["All"] + STATUSES, key="f_req_status")
@@ -1720,25 +1675,20 @@ def page_admin():
                 delete = a2.form_submit_button("Delete request")
             if save:
                 with db() as c:
-                    c.execute(
-                        "UPDATE requests SET status=%s, updated_at=%s WHERE request_id=%s",
-                        (status, now_str(), rid),
-                    )
+                    c.execute("UPDATE requests SET status=?, updated_at=? WHERE request_id=?", (status, now_str(), rid))
                     if flag != "Keep as is":
-                        c.execute(
-                            "UPDATE requests SET flagged=%s WHERE request_id=%s",
-                            (1 if flag.startswith("Flag") else 0, rid),
-                        )
+                        c.execute("UPDATE requests SET flagged=? WHERE request_id=?", (1 if flag.startswith("Flag") else 0, rid))
                 st.rerun()
             if delete:
                 if confirm_del:
                     with db() as c:
-                        c.execute("DELETE FROM responses WHERE request_id=%s", (rid,))
-                        c.execute("DELETE FROM requests WHERE request_id=%s", (rid,))
+                        c.execute("DELETE FROM responses WHERE request_id=?", (rid,))
+                        c.execute("DELETE FROM requests WHERE request_id=?", (rid,))
                     st.rerun()
                 else:
                     st.warning("Tick the confirmation box to delete.")
 
+    # ---------------- donors ----------------
     with t2:
         all_donors = rows("SELECT * FROM donors ORDER BY created_at DESC")
         cities = sorted({d["city"] for d in all_donors})
@@ -1780,15 +1730,13 @@ def page_admin():
                 else:
                     with db() as c:
                         if act == "Delete donor":
-                            c.execute("DELETE FROM responses WHERE donor_id=%s", (did,))
-                            c.execute("DELETE FROM donors WHERE id=%s", (did,))
+                            c.execute("DELETE FROM responses WHERE donor_id=?", (did,))
+                            c.execute("DELETE FROM donors WHERE id=?", (did,))
                         else:
-                            c.execute(
-                                "UPDATE donors SET available=%s WHERE id=%s",
-                                (1 if act == "Mark available" else 0, did),
-                            )
+                            c.execute("UPDATE donors SET available=? WHERE id=?", (1 if act == "Mark available" else 0, did))
                     st.rerun()
 
+    # ---------------- statistics ----------------
     with t3:
         c1, c2 = st.columns(2)
         with c1:
@@ -1800,6 +1748,7 @@ def page_admin():
             st.bar_chart(pd.DataFrame({"Requests": list(s["by_status"].values())}, index=list(s["by_status"].keys())),
                          color="#1E40AF", height=260)
 
+    # ---------------- admin team ----------------
     with t4:
         admins = rows("SELECT * FROM admins ORDER BY id")
         cards = []
@@ -1827,7 +1776,7 @@ def page_admin():
                     st.error("New password must be at least 8 characters and match the confirmation.")
                 else:
                     with db() as c:
-                        c.execute("UPDATE admins SET pw_hash=%s WHERE id=%s", (hash_pin(n1), me["id"]))
+                        c.execute("UPDATE admins SET pw_hash=? WHERE id=?", (hash_pin(n1), me["id"]))
                     st.success("Password changed.")
         with c2:
             others = {a["id"]: f'{a["full_name"]} (@{a["username"]})' for a in admins if a["id"] != me["id"]}
@@ -1841,7 +1790,7 @@ def page_admin():
                 rm = st.form_submit_button("Remove admin", disabled=not others)
             if rm and target:
                 with db() as c:
-                    c.execute("DELETE FROM admins WHERE id=%s", (target,))
+                    c.execute("DELETE FROM admins WHERE id=?", (target,))
                 st.rerun()
 
 
