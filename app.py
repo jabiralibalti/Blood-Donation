@@ -1,10 +1,11 @@
 """
 BloodConnect AI – Pakistan
 AI-powered blood donation & donor matching platform
-Stack: Python, Streamlit, Groq API (tool calling), SQLite, Pandas
+Stack: Python, Streamlit, Groq API (tool calling), Supabase (PostgreSQL), Pandas
 
 Run locally:   streamlit run app.py
 Secrets (Streamlit Cloud -> App settings -> Secrets, or .streamlit/secrets.toml):
+    DATABASE_URL   = "postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres?sslmode=require"
     GROQ_API_KEY   = "gsk_..."
     APP_URL        = "https://your-app-name.streamlit.app"   # used in the verification email link
     SMTP_HOST      = "smtp.gmail.com"
@@ -22,12 +23,13 @@ import os
 import re
 import secrets as pysecrets
 import smtplib
-import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 
 import pandas as pd
+import psycopg
+from psycopg.rows import dict_row
 import streamlit as st
 
 try:
@@ -53,7 +55,6 @@ st.set_page_config(
 # ----------------------------------------------------------------------------
 # CONSTANTS
 # ----------------------------------------------------------------------------
-DB_PATH = os.getenv("BLOODCONNECT_DB", "bloodconnect.db")
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 
 BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
@@ -178,37 +179,53 @@ def verify_pin(pin, stored):
 
 
 # ----------------------------------------------------------------------------
-# DATABASE
+# DATABASE (SUPABASE / POSTGRESQL)
 # ----------------------------------------------------------------------------
+def _db_url():
+    return get_secret("DATABASE_URL") or get_secret("SUPABASE_DB_URL") or ""
+
+
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    url = _db_url()
+    if not url:
+        raise RuntimeError(
+            "DATABASE_URL is missing. Add your Supabase Postgres connection string to Streamlit Secrets."
+        )
+    conn = psycopg.connect(url, row_factory=dict_row, prepare_threshold=None)
     try:
         yield conn
         conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
 
+def _q(sql):
+    """Convert SQLite-style ? placeholders to PostgreSQL %s placeholders."""
+    return sql.replace("?", "%s")
+
+
 def rows(sql, params=()):
     with db() as c:
-        return [dict(r) for r in c.execute(sql, params).fetchall()]
+        return [dict(r) for r in c.execute(_q(sql), params).fetchall()]
 
 
 def one(sql, params=()):
     with db() as c:
-        r = c.execute(sql, params).fetchone()
+        r = c.execute(_q(sql), params).fetchone()
         return dict(r) if r else None
 
 
 @st.cache_resource
 def init_db():
     with db() as c:
-        c.executescript(
+        c.execute(
             """
             CREATE TABLE IF NOT EXISTS donors (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGSERIAL PRIMARY KEY,
                 full_name TEXT NOT NULL,
                 blood_group TEXT NOT NULL,
                 city TEXT NOT NULL,
@@ -220,7 +237,11 @@ def init_db():
                 consent_contact INTEGER NOT NULL DEFAULT 0,
                 pin_hash TEXT,
                 created_at TEXT
-            );
+            )
+            """
+        )
+        c.execute(
+            """
             CREATE TABLE IF NOT EXISTS requests (
                 request_id TEXT PRIMARY KEY,
                 patient_name TEXT NOT NULL,
@@ -236,9 +257,13 @@ def init_db():
                 flagged INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT,
                 updated_at TEXT
-            );
+            )
+            """
+        )
+        c.execute(
+            """
             CREATE TABLE IF NOT EXISTS admins (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id BIGSERIAL PRIMARY KEY,
                 username TEXT NOT NULL UNIQUE,
                 full_name TEXT NOT NULL,
                 pw_hash TEXT NOT NULL,
@@ -247,26 +272,37 @@ def init_db():
                 verified INTEGER NOT NULL DEFAULT 1,
                 verify_hash TEXT,
                 verify_expires TEXT
-            );
+            )
+            """
+        )
+        c.execute(
+            """
             CREATE TABLE IF NOT EXISTS responses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                request_id TEXT NOT NULL,
-                donor_id INTEGER NOT NULL,
+                id BIGSERIAL PRIMARY KEY,
+                request_id TEXT NOT NULL REFERENCES requests(request_id) ON DELETE CASCADE,
+                donor_id BIGINT NOT NULL REFERENCES donors(id) ON DELETE CASCADE,
                 response TEXT NOT NULL,
                 created_at TEXT,
                 UNIQUE(request_id, donor_id)
-            );
+            )
             """
         )
-        cols = {r[1] for r in c.execute("PRAGMA table_info(admins)")}
-        for col, ddl in (("email", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 1"),
-                         ("verify_hash", "TEXT"), ("verify_expires", "TEXT")):
-            if col not in cols:
-                c.execute(f"ALTER TABLE admins ADD COLUMN {col} {ddl}")
+        # Ensure columns exist on older tables
+        for col, ddl in (
+            ("email", "TEXT"),
+            ("verified", "INTEGER NOT NULL DEFAULT 1"),
+            ("verify_hash", "TEXT"),
+            ("verify_expires", "TEXT"),
+        ):
+            c.execute(f"ALTER TABLE admins ADD COLUMN IF NOT EXISTS {col} {ddl}")
+
         # Remove sample donors created by older versions of this app (real data only).
         demo_phones = [f"0300000000{i}" for i in range(1, 10)] + ["03000000010", "03000000011", "03000000012"]
-        ph = ",".join("?" * len(demo_phones))
-        c.execute(f"DELETE FROM responses WHERE donor_id IN (SELECT id FROM donors WHERE phone IN ({ph}))", demo_phones)
+        ph = ",".join(["%s"] * len(demo_phones))
+        c.execute(
+            f"DELETE FROM responses WHERE donor_id IN (SELECT id FROM donors WHERE phone IN ({ph}))",
+            demo_phones,
+        )
         c.execute(f"DELETE FROM donors WHERE phone IN ({ph})", demo_phones)
     return True
 
@@ -275,14 +311,17 @@ def init_db():
 def register_donor(name, bg, city, area, phone, last_donation, available, consent_contact, pin):
     try:
         with db() as c:
-            cur = c.execute(
+            row = c.execute(
                 "INSERT INTO donors(full_name,blood_group,city,area,phone,last_donation,available,"
-                "consent_data,consent_contact,pin_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                (name, bg, city, area, phone, last_donation, int(available), 1,
-                 int(consent_contact), hash_pin(pin), now_str()),
-            )
-            return cur.lastrowid, None
-    except sqlite3.IntegrityError:
+                "consent_data,consent_contact,pin_hash,created_at) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+                (
+                    name, bg, city, area, phone, last_donation, int(available), 1,
+                    int(consent_contact), hash_pin(pin), now_str(),
+                ),
+            ).fetchone()
+            return row["id"], None
+    except psycopg.errors.UniqueViolation:
         return None, "This mobile number is already registered as a donor."
 
 
@@ -299,7 +338,7 @@ def login_donor(phone, pin):
 
 def search_donors_db(blood_group, city="", area="", include_compatible=False, limit=30):
     groups = donor_groups_for(blood_group, include_compatible)
-    ph = ",".join("?" * len(groups))
+    ph = ",".join(["?"] * len(groups))
     sql = f"SELECT * FROM donors WHERE available=1 AND consent_data=1 AND blood_group IN ({ph})"
     params = list(groups)
     if (city or "").strip():
@@ -318,17 +357,18 @@ def create_request(name, bg, hospital, city, area, units, urgency, contact, note
     with db() as c:
         while True:
             rid = "BC-" + pysecrets.token_hex(3).upper()
-            if not c.execute("SELECT 1 FROM requests WHERE request_id=?", (rid,)).fetchone():
+            if not c.execute("SELECT 1 FROM requests WHERE request_id=%s", (rid,)).fetchone():
                 break
         repeat = c.execute(
-            "SELECT COUNT(*) FROM requests WHERE contact=? AND status IN ('Pending','Donor Contacted','Accepted')",
+            "SELECT COUNT(*) AS n FROM requests WHERE contact=%s AND status IN ('Pending','Donor Contacted','Accepted')",
             (contact,),
-        ).fetchone()[0]
+        ).fetchone()["n"]
         flagged = 1 if (units > 6 or repeat >= 3) else 0  # simple suspicious-request rule
         ts = now_str()
         c.execute(
             "INSERT INTO requests(request_id,patient_name,blood_group,hospital,city,area,units,urgency,"
-            "contact,notes,status,flagged,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "contact,notes,status,flagged,created_at,updated_at) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
             (rid, name, bg, hospital, city, area, units, urgency, contact, notes, "Pending", flagged, ts, ts),
         )
     return rid
@@ -340,18 +380,22 @@ def get_request(rid):
 
 def set_request_status(rid, status):
     with db() as c:
-        c.execute("UPDATE requests SET status=?, updated_at=? WHERE request_id=?", (status, now_str(), rid))
+        c.execute(
+            "UPDATE requests SET status=%s, updated_at=%s WHERE request_id=%s",
+            (status, now_str(), rid),
+        )
 
 
 def respond_to_request(rid, donor_id, response):
     with db() as c:
         c.execute(
-            "INSERT OR REPLACE INTO responses(request_id,donor_id,response,created_at) VALUES (?,?,?,?)",
+            "INSERT INTO responses(request_id,donor_id,response,created_at) VALUES (%s,%s,%s,%s) "
+            "ON CONFLICT (request_id, donor_id) DO UPDATE SET response=EXCLUDED.response, created_at=EXCLUDED.created_at",
             (rid, donor_id, response, now_str()),
         )
         if response == "Accepted":
             c.execute(
-                "UPDATE requests SET status='Accepted', updated_at=? WHERE request_id=? "
+                "UPDATE requests SET status='Accepted', updated_at=%s WHERE request_id=%s "
                 "AND status IN ('Pending','Donor Contacted')",
                 (now_str(), rid),
             )
@@ -359,14 +403,20 @@ def respond_to_request(rid, donor_id, response):
 
 def get_stats():
     with db() as c:
-        total = c.execute("SELECT COUNT(*) FROM donors").fetchone()[0]
-        avail = c.execute("SELECT COUNT(*) FROM donors WHERE available=1").fetchone()[0]
+        total = c.execute("SELECT COUNT(*) AS n FROM donors").fetchone()["n"]
+        avail = c.execute("SELECT COUNT(*) AS n FROM donors WHERE available=1").fetchone()["n"]
         active = c.execute(
-            "SELECT COUNT(*) FROM requests WHERE status IN ('Pending','Donor Contacted','Accepted')"
-        ).fetchone()[0]
-        done = c.execute("SELECT COUNT(*) FROM requests WHERE status='Completed'").fetchone()[0]
-        groups = {r[0]: r[1] for r in c.execute("SELECT blood_group, COUNT(*) FROM donors GROUP BY blood_group")}
-        by_status = {r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM requests GROUP BY status")}
+            "SELECT COUNT(*) AS n FROM requests WHERE status IN ('Pending','Donor Contacted','Accepted')"
+        ).fetchone()["n"]
+        done = c.execute("SELECT COUNT(*) AS n FROM requests WHERE status='Completed'").fetchone()["n"]
+        groups = {
+            r["blood_group"]: r["n"]
+            for r in c.execute("SELECT blood_group, COUNT(*) AS n FROM donors GROUP BY blood_group").fetchall()
+        }
+        by_status = {
+            r["status"]: r["n"]
+            for r in c.execute("SELECT status, COUNT(*) AS n FROM requests GROUP BY status").fetchall()
+        }
     return {
         "total": total, "available": avail, "active": active, "completed": done,
         "groups": {g: groups.get(g, 0) for g in BLOOD_GROUPS},
@@ -1062,7 +1112,7 @@ def execute_tool(name, raw_args, ctx):
             req = get_request(args.get("request_id", ""))
             if not req:
                 return {"found": False, "message": "No request found with this ID."}
-            accepted = one("SELECT COUNT(*) n FROM responses WHERE request_id=? AND response='Accepted'",
+            accepted = one("SELECT COUNT(*) AS n FROM responses WHERE request_id=? AND response='Accepted'",
                            (req["request_id"],))["n"]
             return {"found": True, "request_id": req["request_id"], "status": req["status"],
                     "blood_group": req["blood_group"], "hospital": req["hospital"], "city": req["city"],
@@ -1206,7 +1256,8 @@ def page_track():
     if not req:
         st.error("No request found with this ID. Please check it and try again.")
         return
-    accepted = one("SELECT COUNT(*) n FROM responses WHERE request_id=? AND response='Accepted'", (req["request_id"],))["n"]
+    accepted = one("SELECT COUNT(*) AS n FROM responses WHERE request_id=? AND response='Accepted'",
+                   (req["request_id"],))["n"]
     st.markdown(request_box_html(req, show_contact=True), unsafe_allow_html=True)
     st.markdown(status_timeline(req["status"]), unsafe_allow_html=True)
     if accepted:
@@ -1265,7 +1316,7 @@ def page_portal():
     tab1, tab2 = st.tabs(["Requests for me", "My profile"])
     with tab1:
         recipients = [r for r, can in RECIPIENT_CAN_RECEIVE_FROM.items() if donor["blood_group"] in can]
-        ph = ",".join("?" * len(recipients))
+        ph = ",".join(["?"] * len(recipients))
         open_reqs = rows(
             f"SELECT * FROM requests WHERE status IN ('Pending','Donor Contacted') AND blood_group IN ({ph}) "
             f"AND LOWER(city)=LOWER(?) ORDER BY created_at DESC",
@@ -1309,8 +1360,10 @@ def page_portal():
             save = st.form_submit_button("Save profile", type="primary")
         if save:
             with db() as c:
-                c.execute("UPDATE donors SET area=?, last_donation=?, available=?, consent_contact=? WHERE id=?",
-                          (area.strip(), last.isoformat() if last else None, int(avail), int(cc), donor["id"]))
+                c.execute(
+                    "UPDATE donors SET area=%s, last_donation=%s, available=%s, consent_contact=%s WHERE id=%s",
+                    (area.strip(), last.isoformat() if last else None, int(avail), int(cc), donor["id"]),
+                )
             st.success("Profile updated.")
             st.rerun()
         with st.expander("Delete my donor profile"):
@@ -1318,8 +1371,8 @@ def page_portal():
             sure = st.checkbox("I understand and want to delete my profile", key="del_sure")
             if st.button("Delete my profile", key="del_btn", disabled=not sure):
                 with db() as c:
-                    c.execute("DELETE FROM responses WHERE donor_id=?", (donor["id"],))
-                    c.execute("DELETE FROM donors WHERE id=?", (donor["id"],))
+                    c.execute("DELETE FROM responses WHERE donor_id=%s", (donor["id"],))
+                    c.execute("DELETE FROM donors WHERE id=%s", (donor["id"],))
                 st.session_state.pop("donor_id", None)
                 st.rerun()
 
@@ -1422,19 +1475,23 @@ def _new_token():
 def start_admin_verification(email, full_name, username, password):
     """Create a pending admin account and email a verification link. Returns an error string or None."""
     with db() as c:
-        taken = c.execute("SELECT 1 FROM admins WHERE verified=1 AND (username=? OR email=?)",
-                          (username, email)).fetchone()
+        taken = c.execute(
+            "SELECT 1 FROM admins WHERE verified=1 AND (username=%s OR email=%s)",
+            (username, email),
+        ).fetchone()
         if taken:
             return "This username or email is already registered. Try logging in instead."
-        c.execute("DELETE FROM admins WHERE verified=0 AND (username=? OR email=?)", (username, email))
+        c.execute("DELETE FROM admins WHERE verified=0 AND (username=%s OR email=%s)", (username, email))
         token, token_hash, expires = _new_token()
-        c.execute("INSERT INTO admins(username,full_name,pw_hash,created_at,email,verified,verify_hash,verify_expires) "
-                  "VALUES (?,?,?,?,?,?,?,?)",
-                  (username, full_name, hash_pin(password), now_str(), email, 0, token_hash, expires))
+        c.execute(
+            "INSERT INTO admins(username,full_name,pw_hash,created_at,email,verified,verify_hash,verify_expires) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            (username, full_name, hash_pin(password), now_str(), email, 0, token_hash, expires),
+        )
     err = send_verification_email(email, full_name, token)
     if err:
         with db() as c:
-            c.execute("DELETE FROM admins WHERE username=? AND verified=0", (username,))
+            c.execute("DELETE FROM admins WHERE username=%s AND verified=0", (username,))
     return err
 
 
@@ -1444,407 +1501,11 @@ def resend_verification(username):
         return "No pending account found."
     token, token_hash, expires = _new_token()
     with db() as c:
-        c.execute("UPDATE admins SET verify_hash=?, verify_expires=? WHERE id=?", (token_hash, expires, adm["id"]))
+        c.execute(
+            "UPDATE admins SET verify_hash=%s, verify_expires=%s WHERE id=%s",
+            (token_hash, expires, adm["id"]),
+        )
     return send_verification_email(adm["email"], adm["full_name"], token)
 
 
-def verify_admin_token(token):
-    """Returns (result, admin) where result is ok | already | expired | invalid."""
-    th = hashlib.sha256((token or "").encode()).hexdigest()
-    adm = one("SELECT * FROM admins WHERE verify_hash=?", (th,))
-    if not adm:
-        return "invalid", None
-    if adm["verified"]:
-        return "already", adm
-    if (adm["verify_expires"] or "") < now_dt().strftime(TS_FMT):
-        return "expired", adm
-    with db() as c:
-        c.execute("UPDATE admins SET verified=1 WHERE id=?", (adm["id"],))
-    return "ok", adm
-
-
-def leave_verify_page():
-    st.query_params.clear()
-    st.session_state.page = "admin"
-
-
-def page_verify(token):
-    page_header("✉️", "Email Verification", "Confirming your BloodConnect AI admin account.")
-    result, adm = verify_admin_token(token)
-    if result in ("ok", "already"):
-        st.markdown(
-            f'<div class="rid-card"><div class="r1">Hello {e(adm["full_name"])}</div>'
-            f'<div class="r2">Verification completed ✅</div>'
-            f'<div class="r3">Your email is verified. Open the Admin Portal and log in with your username and password.</div></div>',
-            unsafe_allow_html=True)
-        st.button("Go to Admin Portal login", type="primary", on_click=leave_verify_page)
-    elif result == "expired":
-        st.error("This verification link has expired. Go to the Admin Portal, try to log in, and choose "
-                 "**Resend verification email**.")
-        st.button("Go to Admin Portal", on_click=leave_verify_page)
-    else:
-        st.error("This verification link is not valid. Please request a new one from the Admin Portal.")
-        st.button("Go to Admin Portal", on_click=leave_verify_page)
-
-
-@st.fragment(run_every=4)
-def verification_status():
-    """Waits (auto-refreshing) until the emailed link has been clicked."""
-    uname = st.session_state.get("pending_admin")
-    adm = get_admin(uname) if uname else None
-    if adm and adm["verified"]:
-        st.session_state.pending_verified = True
-        st.rerun()
-    if not adm:
-        st.session_state.pop("pending_admin", None)
-        st.rerun()
-    st.markdown(
-        f'<div class="rid-card"><div class="r1">Verification email sent</div>'
-        f'<div class="r2" style="font-size:1.3rem">{e(mask_email(adm["email"]))}</div>'
-        f'<div class="r3">Open the email and click <b>Verify my email</b>. This page updates automatically.</div></div>',
-        unsafe_allow_html=True)
-    c1, c2, _ = st.columns([1.4, 1.4, 2])
-    if c1.button("Resend email", key="resend_signup"):
-        err = resend_verification(uname)
-        st.error(err) if err else st.success("Verification email sent again.")
-    if c2.button("Use another email", key="cancel_signup"):
-        with db() as c:
-            c.execute("DELETE FROM admins WHERE username=? AND verified=0", (uname,))
-        st.session_state.pop("pending_admin", None)
-        st.rerun()
-
-
-def admin_auth_view():
-    tab_in, tab_up = st.tabs(["Log in", "Create admin account"])
-
-    with tab_in:
-        with st.form("admin_login"):
-            user = st.text_input("Username or email", placeholder="your admin username")
-            pw = st.text_input("Password", type="password")
-            ok = st.form_submit_button("Log in", type="primary")
-        if ok:
-            if st.session_state.get("admin_fail", 0) >= 5:
-                st.error("Too many failed attempts. Reload the page to try again.")
-            else:
-                adm = get_admin(user)
-                if adm and verify_pin(pw, adm["pw_hash"]):
-                    if adm["verified"]:
-                        st.session_state.admin_user = adm["username"]
-                        st.session_state.admin_fail = 0
-                        st.session_state.pop("unverified_user", None)
-                        st.rerun()
-                    else:
-                        st.session_state.unverified_user = adm["username"]
-                else:
-                    st.session_state.admin_fail = st.session_state.get("admin_fail", 0) + 1
-                    st.error("Incorrect username or password.")
-        if st.session_state.get("unverified_user"):
-            st.warning("Your email is not verified yet. Open the verification email we sent and click the button.")
-            if st.button("Resend verification email", key="resend_login"):
-                err = resend_verification(st.session_state.unverified_user)
-                st.error(err) if err else st.success("Verification email sent. Check your inbox (and spam folder).")
-        st.caption("No account yet? Open the **Create admin account** tab.")
-
-    with tab_up:
-        if st.session_state.get("pending_verified"):
-            st.success("✅ Verification completed. Open the **Log in** tab and sign in with your username and password.")
-        elif st.session_state.get("pending_admin"):
-            verification_status()
-        else:
-            with st.form("admin_signup"):
-                fname = st.text_input("Full name", placeholder="e.g. Jabir Ali")
-                email = st.text_input("Email address", placeholder="name@example.com",
-                                      help="We send a verification link to this address.")
-                uname = st.text_input("Username", placeholder="letters, numbers, underscore (3-30)")
-                pw1 = st.text_input("Password (min 8 characters)", type="password")
-                pw2 = st.text_input("Confirm password", type="password")
-                create = st.form_submit_button("Create account", type="primary")
-            if allowed_admin_emails():
-                st.caption("Admin accounts are limited to approved email addresses.")
-            if create:
-                errors = []
-                u, em = (uname or "").strip().lower(), (email or "").strip().lower()
-                if len((fname or "").strip()) < 3:
-                    errors.append("Enter your full name.")
-                if not EMAIL_RE.match(em):
-                    errors.append("Enter a valid email address.")
-                elif allowed_admin_emails() and em not in allowed_admin_emails():
-                    errors.append("This email address is not approved for admin access.")
-                if not ADMIN_USER_RE.match(u):
-                    errors.append("Username must be 3-30 characters: lowercase letters, numbers or underscore.")
-                if len(pw1 or "") < 8:
-                    errors.append("Password must be at least 8 characters.")
-                elif pw1 != pw2:
-                    errors.append("Passwords do not match.")
-                if errors:
-                    for msg in errors:
-                        st.error(msg)
-                else:
-                    with st.spinner("Sending verification email..."):
-                        err = start_admin_verification(em, fname.strip(), u, pw1)
-                    if err:
-                        st.error(err)
-                    else:
-                        st.session_state.pending_admin = u
-                        st.rerun()
-
-
-def admin_donor_cards_html(donors, show_phone):
-    cards = []
-    for d in donors:
-        phone = e(d["phone"]) if show_phone else e(mask_phone(d["phone"]))
-        avail = ('<span class="badge b-ok">Available</span>' if d["available"]
-                 else '<span class="badge b-gray">Not available</span>')
-        share = ('<span class="badge b-info">Contact shareable</span>' if d["consent_contact"]
-                 else '<span class="badge b-gray">Contact private</span>')
-        loc = e(d["city"]) + (f', {e(d["area"])}' if d["area"] else "")
-        cards.append(
-            f'<div class="dcard"><div class="bgbadge">{e(d["blood_group"])}</div><div>'
-            f'<div class="nm">{e(d["full_name"])}</div>'
-            f'<div class="meta">📍 {loc}<br>🗓️ Last donation: {e(d["last_donation"] or "Not provided")}'
-            f'<br>📞 {phone}<br>🕒 Registered: {e(d["created_at"] or "")}</div>'
-            f'<div>{avail}{share}</div></div></div>')
-    return '<div class="grid">' + "".join(cards) + "</div>"
-
-
-def page_admin():
-    page_header("🛡️", "Admin Portal", "Review donors, blood requests and platform activity.")
-    if not st.session_state.get("admin_user"):
-        admin_auth_view()
-        return
-    me = get_admin(st.session_state.admin_user)
-    if not me:
-        st.session_state.pop("admin_user", None)
-        st.rerun()
-    h1, h2, h3 = st.columns([4, 1.6, 1])
-    h1.markdown(f'<div class="reqbox"><div class="rt">Signed in as {e(me["full_name"])}</div>'
-                f'<div class="rm">@{e(me["username"])}</div></div>', unsafe_allow_html=True)
-    show_phone = h2.toggle("Show full phone numbers", value=False, key="adm_show_phone")
-    if h3.button("Log out", key="admin_logout"):
-        st.session_state.pop("admin_user", None)
-        st.rerun()
-
-    s = get_stats()
-    cols = st.columns(4)
-    for col, (icon, label, val) in zip(cols, [
-        ("🩸", "Total donors", s["total"]), ("✅", "Available donors", s["available"]),
-        ("🚨", "Active requests", s["active"]), ("🏁", "Completed", s["completed"])]):
-        col.markdown(f'<div class="mcard"><div class="ic">{icon}</div><div><div class="val">{val}</div>'
-                     f'<div class="lbl">{label}</div></div></div>', unsafe_allow_html=True)
-    st.write("")
-    t1, t2, t3, t4 = st.tabs(["Blood requests", "Donors", "Statistics", "Admin team"])
-
-    # ---------------- requests ----------------
-    with t1:
-        f1, f2, f3 = st.columns([1.2, 1.2, 2])
-        f_status = f1.selectbox("Status", ["All"] + STATUSES, key="f_req_status")
-        f_bg = f2.selectbox("Blood group", ["All"] + BLOOD_GROUPS, key="f_req_bg")
-        f_q = f3.text_input("Search", placeholder="Request ID, name, hospital or city", key="f_req_q")
-        reqs = rows("SELECT * FROM requests ORDER BY flagged DESC, created_at DESC")
-        if f_status != "All":
-            reqs = [r for r in reqs if r["status"] == f_status]
-        if f_bg != "All":
-            reqs = [r for r in reqs if r["blood_group"] == f_bg]
-        if f_q.strip():
-            q = f_q.strip().lower()
-            reqs = [r for r in reqs if q in " ".join(str(r[k]) for k in
-                    ("request_id", "patient_name", "hospital", "city", "area")).lower()]
-        st.caption(f"{len(reqs)} request(s)")
-        limit = st.session_state.get("adm_req_n", 20)
-        if not reqs:
-            st.info("No blood requests match these filters.")
-        for r in reqs[:limit]:
-            r2 = dict(r)
-            if not show_phone:
-                r2["contact"] = mask_phone(r["contact"])
-            st.markdown(request_box_html(r2, show_contact=True), unsafe_allow_html=True)
-        if len(reqs) > limit:
-            st.button("Show more requests", key="more_req",
-                      on_click=lambda: st.session_state.update(adm_req_n=limit + 20))
-        if reqs:
-            labels = {r["request_id"]: f'{r["request_id"]} · {r["blood_group"]} · {r["hospital"]}' for r in reqs}
-            with st.form("admin_req_form"):
-                st.markdown("**Update a request**")
-                c1, c2, c3 = st.columns(3)
-                rid = c1.selectbox("Request", list(labels.keys()), format_func=lambda k: labels[k])
-                status = c2.selectbox("New status", STATUSES)
-                flag = c3.selectbox("Review flag", ["Keep as is", "Flag for review", "Clear flag"])
-                confirm_del = st.checkbox("I want to delete this request permanently")
-                a1, a2 = st.columns(2)
-                save = a1.form_submit_button("Save changes", type="primary")
-                delete = a2.form_submit_button("Delete request")
-            if save:
-                with db() as c:
-                    c.execute("UPDATE requests SET status=?, updated_at=? WHERE request_id=?", (status, now_str(), rid))
-                    if flag != "Keep as is":
-                        c.execute("UPDATE requests SET flagged=? WHERE request_id=?", (1 if flag.startswith("Flag") else 0, rid))
-                st.rerun()
-            if delete:
-                if confirm_del:
-                    with db() as c:
-                        c.execute("DELETE FROM responses WHERE request_id=?", (rid,))
-                        c.execute("DELETE FROM requests WHERE request_id=?", (rid,))
-                    st.rerun()
-                else:
-                    st.warning("Tick the confirmation box to delete.")
-
-    # ---------------- donors ----------------
-    with t2:
-        all_donors = rows("SELECT * FROM donors ORDER BY created_at DESC")
-        cities = sorted({d["city"] for d in all_donors})
-        f1, f2, f3, f4 = st.columns([1.1, 1.3, 1.2, 1.6])
-        d_bg = f1.selectbox("Blood group", ["All"] + BLOOD_GROUPS, key="f_don_bg")
-        d_city = f2.selectbox("City", ["All"] + cities, key="f_don_city")
-        d_av = f3.selectbox("Availability", ["All", "Available", "Not available"], key="f_don_av")
-        d_q = f4.text_input("Search name", key="f_don_q", placeholder="Donor name")
-        donors = all_donors
-        if d_bg != "All":
-            donors = [d for d in donors if d["blood_group"] == d_bg]
-        if d_city != "All":
-            donors = [d for d in donors if d["city"] == d_city]
-        if d_av != "All":
-            donors = [d for d in donors if bool(d["available"]) == (d_av == "Available")]
-        if d_q.strip():
-            donors = [d for d in donors if d_q.strip().lower() in d["full_name"].lower()]
-        st.caption(f"{len(donors)} donor(s)")
-        dlimit = st.session_state.get("adm_don_n", 24)
-        if donors:
-            st.markdown(admin_donor_cards_html(donors[:dlimit], show_phone), unsafe_allow_html=True)
-        else:
-            st.info("No donors match these filters.")
-        if len(donors) > dlimit:
-            st.button("Show more donors", key="more_don",
-                      on_click=lambda: st.session_state.update(adm_don_n=dlimit + 24))
-        if donors:
-            dl = {d["id"]: f'{d["full_name"]} · {d["blood_group"]} · {d["city"]}' for d in donors}
-            with st.form("admin_donor_form"):
-                st.markdown("**Manage a donor**")
-                c1, c2 = st.columns(2)
-                did = c1.selectbox("Donor", list(dl.keys()), format_func=lambda k: dl[k])
-                act = c2.selectbox("Action", ["Mark available", "Mark unavailable", "Delete donor"])
-                sure = st.checkbox("I confirm this action")
-                go_btn = st.form_submit_button("Apply", type="primary")
-            if go_btn:
-                if not sure:
-                    st.warning("Tick the confirmation box first.")
-                else:
-                    with db() as c:
-                        if act == "Delete donor":
-                            c.execute("DELETE FROM responses WHERE donor_id=?", (did,))
-                            c.execute("DELETE FROM donors WHERE id=?", (did,))
-                        else:
-                            c.execute("UPDATE donors SET available=? WHERE id=?", (1 if act == "Mark available" else 0, did))
-                    st.rerun()
-
-    # ---------------- statistics ----------------
-    with t3:
-        c1, c2 = st.columns(2)
-        with c1:
-            st.markdown("**Donors by blood group**")
-            st.bar_chart(pd.DataFrame({"Donors": list(s["groups"].values())}, index=list(s["groups"].keys())),
-                         color="#C62828", height=260)
-        with c2:
-            st.markdown("**Requests by status**")
-            st.bar_chart(pd.DataFrame({"Requests": list(s["by_status"].values())}, index=list(s["by_status"].keys())),
-                         color="#1E40AF", height=260)
-
-    # ---------------- admin team ----------------
-    with t4:
-        admins = rows("SELECT * FROM admins ORDER BY id")
-        cards = []
-        for a in admins:
-            badge = ('<span class="badge b-ok">Verified</span>' if a["verified"]
-                     else '<span class="badge b-warn">Awaiting verification</span>')
-            you = '<span class="badge b-info">You</span>' if a["id"] == me["id"] else ""
-            cards.append(f'<div class="dcard"><div class="bgbadge">👤</div><div><div class="nm">{e(a["full_name"])}</div>'
-                         f'<div class="meta">@{e(a["username"])}<br>✉️ {e(mask_email(a["email"])) if a.get("email") else "No email"}'
-                         f'</div><div>{badge}{you}</div></div></div>')
-        st.markdown('<div class="grid">' + "".join(cards) + "</div>", unsafe_allow_html=True)
-        st.write("")
-        c1, c2 = st.columns(2)
-        with c1:
-            with st.form("admin_pw_form"):
-                st.markdown("**Change my password**")
-                cur = st.text_input("Current password", type="password")
-                n1 = st.text_input("New password (min 8 characters)", type="password")
-                n2 = st.text_input("Confirm new password", type="password")
-                chg = st.form_submit_button("Change password", type="primary")
-            if chg:
-                if not verify_pin(cur, me["pw_hash"]):
-                    st.error("Current password is incorrect.")
-                elif len(n1) < 8 or n1 != n2:
-                    st.error("New password must be at least 8 characters and match the confirmation.")
-                else:
-                    with db() as c:
-                        c.execute("UPDATE admins SET pw_hash=? WHERE id=?", (hash_pin(n1), me["id"]))
-                    st.success("Password changed.")
-        with c2:
-            others = {a["id"]: f'{a["full_name"]} (@{a["username"]})' for a in admins if a["id"] != me["id"]}
-            with st.form("admin_del_form"):
-                st.markdown("**Remove another admin**")
-                if others:
-                    target = st.selectbox("Admin", list(others.keys()), format_func=lambda k: others[k])
-                else:
-                    target = None
-                    st.caption("No other admin accounts.")
-                rm = st.form_submit_button("Remove admin", disabled=not others)
-            if rm and target:
-                with db() as c:
-                    c.execute("DELETE FROM admins WHERE id=?", (target,))
-                st.rerun()
-
-
-# ----------------------------------------------------------------------------
-# SIDEBAR + ROUTER
-# ----------------------------------------------------------------------------
-NAV = {
-    "home": "🏠  Home Dashboard",
-    "find": "🔍  Find Donors",
-    "ai": "🤖  AI Assistant",
-    "track": "📍  Track Request",
-    "portal": "👤  Donor Portal",
-    "admin": "🛡️  Admin Portal",
-}
-ROUTES = {
-    "home": page_home, "request": page_request, "donate": page_donate, "find": page_find,
-    "ai": page_ai, "track": page_track, "portal": page_portal, "admin": page_admin,
-}
-
-
-def sidebar():
-    with st.sidebar:
-        st.markdown(
-            '<div class="brand"><div class="logo">🩸</div><div><div class="bt">BloodConnect AI</div>'
-            '<div class="bs">Pakistan</div></div></div>',
-            unsafe_allow_html=True,
-        )
-        st.markdown('<div class="side-label">QUICK ACTIONS</div>', unsafe_allow_html=True)
-        with st.container(key="cta_request"):
-            st.button("🩸  Request Blood", key="btn_request", on_click=go, args=("request",))
-        with st.container(key="cta_donate"):
-            st.button("🤝  Become a Donor", key="btn_donate", on_click=go, args=("donate",))
-        st.markdown('<div class="side-label">MENU</div>', unsafe_allow_html=True)
-        for key, label in NAV.items():
-            st.button(label, key=f"nav_{key}", on_click=go, args=(key,),
-                      type="primary" if st.session_state.page == key else "secondary")
-        st.markdown(
-            '<div class="side-foot">In an emergency, also contact the hospital or nearest blood bank directly. '
-            'This platform does not guarantee blood availability.</div>',
-            unsafe_allow_html=True,
-        )
-
-
-def main():
-    init_db()
-    inject_css()
-    if "page" not in st.session_state:
-        st.session_state.page = "home"
-    sidebar()
-    token = st.query_params.get("verify")
-    if token:
-        page_verify(token)
-        return
-    ROUTES.get(st.session_state.page, page_home)()
-
-
-main()
+def verify_admin_token(token
