@@ -444,6 +444,15 @@ button[data-baseweb="tab"] p{font-weight:600;}
 [data-testid="stChatMessage"]{background:var(--card); border:1px solid var(--line); border-radius:16px; padding:.8rem 1rem;}
 [data-testid="stChatInput"]{background:#FFFFFF; border-radius:14px;}
 
+/* ---------- AI chat answers: always dark text ---------- */
+[data-testid="stChatMessage"], [data-testid="stChatMessageContent"],
+[data-testid="stChatMessage"] :is(p, li, span, div, strong, em, b, i, h1, h2, h3, h4, h5, h6, td, th, label){
+  color:#111827 !important; -webkit-text-fill-color:#111827 !important;}
+[data-testid="stChatMessage"] a{color:#B91C1C !important; -webkit-text-fill-color:#B91C1C !important;}
+[data-testid="stChatMessage"] code{background:#F3F4F6 !important; color:#111827 !important; padding:2px 6px; border-radius:6px;}
+[data-testid="stChatMessage"] pre{background:#F3F4F6 !important;}
+[data-testid="stChatMessage"] pre *{color:#111827 !important;}
+
 /* ---------- hero ---------- */
 .hero{background:linear-gradient(120deg,#7F1D1D 0%,#B91C1C 55%,#DC2626 100%); border-radius:22px; padding:34px 38px;
   margin-bottom:22px; box-shadow:0 14px 34px rgba(153,27,27,.28); position:relative; overflow:hidden;}
