@@ -1,0 +1,1362 @@
+"""
+BloodConnect AI – Pakistan
+AI-powered blood donation & donor matching platform
+Stack: Python, Streamlit, Groq API (tool calling), SQLite, Pandas
+
+Run locally:   streamlit run app.py
+Secrets (Streamlit Cloud -> App settings -> Secrets, or .streamlit/secrets.toml):
+    GROQ_API_KEY   = "gsk_..."
+    ADMIN_PASSWORD = "choose-a-strong-password"
+    # optional: GROQ_MODEL = "llama-3.3-70b-versatile"
+"""
+
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import secrets as pysecrets
+import sqlite3
+from contextlib import contextmanager
+from datetime import date, datetime
+
+import pandas as pd
+import streamlit as st
+
+try:
+    from groq import Groq
+except ImportError:  # app still runs; AI page shows a friendly message
+    Groq = None
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+
+# ----------------------------------------------------------------------------
+# PAGE CONFIG
+# ----------------------------------------------------------------------------
+st.set_page_config(
+    page_title="BloodConnect AI – Pakistan",
+    page_icon="🩸",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+# ----------------------------------------------------------------------------
+# CONSTANTS
+# ----------------------------------------------------------------------------
+DB_PATH = os.getenv("BLOODCONNECT_DB", "bloodconnect.db")
+SEED_DEMO_DATA = True  # set False before real use; loads sample donors on empty DB
+DEFAULT_MODEL = "llama-3.3-70b-versatile"
+
+BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
+CITIES = [
+    "Faisalabad", "Lahore", "Karachi", "Islamabad", "Rawalpindi", "Multan",
+    "Peshawar", "Quetta", "Gujranwala", "Sialkot", "Hyderabad", "Bahawalpur",
+    "Sargodha", "Sahiwal", "Jhang", "Sukkur", "Abbottabad", "Mardan", "Other",
+]
+URGENCY = ["Normal", "Urgent", "Critical"]
+STATUSES = ["Pending", "Donor Contacted", "Accepted", "Completed", "Cancelled"]
+ACTIVE_STATUSES = ("Pending", "Donor Contacted", "Accepted")
+
+# Standard red-cell compatibility (recipient -> groups it can receive from).
+# Informational only: must be confirmed by qualified blood bank staff.
+RECIPIENT_CAN_RECEIVE_FROM = {
+    "O-": ["O-"],
+    "O+": ["O+", "O-"],
+    "A-": ["A-", "O-"],
+    "A+": ["A+", "A-", "O+", "O-"],
+    "B-": ["B-", "O-"],
+    "B+": ["B+", "B-", "O+", "O-"],
+    "AB-": ["AB-", "A-", "B-", "O-"],
+    "AB+": ["AB+", "AB-", "A+", "A-", "B+", "B-", "O+", "O-"],
+}
+
+MEDICAL_NOTE = (
+    "Blood compatibility and donor eligibility must always be confirmed by qualified "
+    "doctors or blood bank staff. Registered donors do not guarantee blood availability."
+)
+
+# ----------------------------------------------------------------------------
+# HELPERS
+# ----------------------------------------------------------------------------
+e = html.escape
+
+
+def get_secret(key, default=None):
+    try:
+        if key in st.secrets:
+            return st.secrets[key]
+    except Exception:
+        pass
+    return os.getenv(key, default)
+
+
+def now_dt():
+    if ZoneInfo:
+        try:
+            return datetime.now(ZoneInfo("Asia/Karachi"))
+        except Exception:
+            pass
+    return datetime.now()
+
+
+def now_str():
+    return now_dt().strftime("%Y-%m-%d %H:%M")
+
+
+def today_date():
+    return now_dt().date()
+
+
+def normalize_phone(raw):
+    """Return Pakistani mobile number as 03XXXXXXXXX or None."""
+    digits = re.sub(r"[^\d+]", "", raw or "")
+    digits = re.sub(r"^(\+92|0092|92)", "0", digits)
+    if re.fullmatch(r"3\d{9}", digits):
+        digits = "0" + digits
+    return digits if re.fullmatch(r"03\d{9}", digits) else None
+
+
+def mask_phone(phone):
+    return f"{phone[:4]}-•••••{phone[-2:]}" if phone and len(phone) >= 6 else "•••••"
+
+
+def normalize_bg(value):
+    if not value:
+        return None
+    s = str(value).strip().upper().replace(" ", "")
+    s = (s.replace("POSITIVE", "+").replace("NEGATIVE", "-")
+          .replace("POS", "+").replace("NEG", "-")
+          .replace("+VE", "+").replace("-VE", "-").replace("0", "O"))
+    return s if s in BLOOD_GROUPS else None
+
+
+def donor_groups_for(recipient_bg, include_compatible):
+    if include_compatible:
+        return RECIPIENT_CAN_RECEIVE_FROM.get(recipient_bg, [recipient_bg])
+    return [recipient_bg]
+
+
+def hash_pin(pin, salt=None):
+    salt = salt or pysecrets.token_hex(8)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt.encode(), 100_000).hex()
+    return f"{salt}${digest}"
+
+
+def verify_pin(pin, stored):
+    try:
+        salt, _ = stored.split("$", 1)
+    except (ValueError, AttributeError):
+        return False
+    return hmac.compare_digest(hash_pin(pin, salt), stored)
+
+
+# ----------------------------------------------------------------------------
+# DATABASE
+# ----------------------------------------------------------------------------
+@contextmanager
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def rows(sql, params=()):
+    with db() as c:
+        return [dict(r) for r in c.execute(sql, params).fetchall()]
+
+
+def one(sql, params=()):
+    with db() as c:
+        r = c.execute(sql, params).fetchone()
+        return dict(r) if r else None
+
+
+@st.cache_resource
+def init_db():
+    with db() as c:
+        c.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS donors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                full_name TEXT NOT NULL,
+                blood_group TEXT NOT NULL,
+                city TEXT NOT NULL,
+                area TEXT,
+                phone TEXT NOT NULL UNIQUE,
+                last_donation TEXT,
+                available INTEGER NOT NULL DEFAULT 1,
+                consent_data INTEGER NOT NULL DEFAULT 0,
+                consent_contact INTEGER NOT NULL DEFAULT 0,
+                pin_hash TEXT,
+                created_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS requests (
+                request_id TEXT PRIMARY KEY,
+                patient_name TEXT NOT NULL,
+                blood_group TEXT NOT NULL,
+                hospital TEXT NOT NULL,
+                city TEXT NOT NULL,
+                area TEXT,
+                units INTEGER NOT NULL DEFAULT 1,
+                urgency TEXT NOT NULL DEFAULT 'Normal',
+                contact TEXT NOT NULL,
+                notes TEXT,
+                status TEXT NOT NULL DEFAULT 'Pending',
+                flagged INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT,
+                updated_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS responses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                request_id TEXT NOT NULL,
+                donor_id INTEGER NOT NULL,
+                response TEXT NOT NULL,
+                created_at TEXT,
+                UNIQUE(request_id, donor_id)
+            );
+            """
+        )
+        count = c.execute("SELECT COUNT(*) FROM donors").fetchone()[0]
+        if SEED_DEMO_DATA and count == 0:
+            demo = [
+                ("Ahmed Raza", "B+", "Faisalabad", "Madina Town", "03000000001", "2025-09-12"),
+                ("Usman Tariq", "B+", "Faisalabad", "Peoples Colony", "03000000002", "2025-07-02"),
+                ("Hassan Ali", "O+", "Faisalabad", "Samanabad", "03000000003", None),
+                ("Bilal Ahmad", "A+", "Faisalabad", "D Ground", "03000000004", "2025-10-20"),
+                ("Zainab Fatima", "O-", "Faisalabad", "Jaranwala Road", "03000000005", "2025-06-15"),
+                ("Ayesha Khan", "AB+", "Lahore", "Gulberg", "03000000006", "2025-08-01"),
+                ("Hamza Sheikh", "B+", "Lahore", "Johar Town", "03000000007", None),
+                ("Fatima Noor", "A-", "Lahore", "DHA", "03000000008", "2025-05-30"),
+                ("Omar Farooq", "O+", "Karachi", "Gulshan-e-Iqbal", "03000000009", "2025-09-25"),
+                ("Sana Malik", "B-", "Karachi", "Clifton", "03000000010", "2025-04-18"),
+                ("Imran Qureshi", "A+", "Islamabad", "G-10", "03000000011", None),
+                ("Maryam Iqbal", "O+", "Islamabad", "F-8", "03000000012", "2025-08-14"),
+            ]
+            pin = hash_pin("1234")
+            for i, (n, bg, city, area, ph, ld) in enumerate(demo):
+                c.execute(
+                    "INSERT INTO donors(full_name,blood_group,city,area,phone,last_donation,available,"
+                    "consent_data,consent_contact,pin_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (n, bg, city, area, ph, ld, 0 if i == 9 else 1, 1, 0 if i % 4 == 3 else 1, pin, now_str()),
+                )
+    return True
+
+
+# ---- donors ---------------------------------------------------------------
+def register_donor(name, bg, city, area, phone, last_donation, available, consent_contact, pin):
+    try:
+        with db() as c:
+            cur = c.execute(
+                "INSERT INTO donors(full_name,blood_group,city,area,phone,last_donation,available,"
+                "consent_data,consent_contact,pin_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (name, bg, city, area, phone, last_donation, int(available), 1,
+                 int(consent_contact), hash_pin(pin), now_str()),
+            )
+            return cur.lastrowid, None
+    except sqlite3.IntegrityError:
+        return None, "This mobile number is already registered as a donor."
+
+
+def get_donor(donor_id):
+    return one("SELECT * FROM donors WHERE id=?", (donor_id,))
+
+
+def login_donor(phone, pin):
+    d = one("SELECT * FROM donors WHERE phone=?", (phone,))
+    if d and verify_pin(pin, d["pin_hash"]):
+        return d
+    return None
+
+
+def search_donors_db(blood_group, city, area="", include_compatible=False, limit=30):
+    groups = donor_groups_for(blood_group, include_compatible)
+    ph = ",".join("?" * len(groups))
+    found = rows(
+        f"SELECT * FROM donors WHERE available=1 AND consent_data=1 "
+        f"AND blood_group IN ({ph}) AND LOWER(city)=LOWER(?)",
+        (*groups, city.strip()),
+    )
+    area_l = (area or "").strip().lower()
+    for d in found:
+        d["same_area"] = bool(area_l and area_l in (d["area"] or "").lower())
+    found.sort(key=lambda d: (not d["same_area"], d["blood_group"] != blood_group, d["full_name"]))
+    return found[:limit]
+
+
+# ---- requests -------------------------------------------------------------
+def create_request(name, bg, hospital, city, area, units, urgency, contact, notes):
+    with db() as c:
+        while True:
+            rid = "BC-" + pysecrets.token_hex(3).upper()
+            if not c.execute("SELECT 1 FROM requests WHERE request_id=?", (rid,)).fetchone():
+                break
+        repeat = c.execute(
+            "SELECT COUNT(*) FROM requests WHERE contact=? AND status IN ('Pending','Donor Contacted','Accepted')",
+            (contact,),
+        ).fetchone()[0]
+        flagged = 1 if (units > 6 or repeat >= 3) else 0  # simple suspicious-request rule
+        ts = now_str()
+        c.execute(
+            "INSERT INTO requests(request_id,patient_name,blood_group,hospital,city,area,units,urgency,"
+            "contact,notes,status,flagged,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (rid, name, bg, hospital, city, area, units, urgency, contact, notes, "Pending", flagged, ts, ts),
+        )
+    return rid
+
+
+def get_request(rid):
+    return one("SELECT * FROM requests WHERE request_id=?", ((rid or "").strip().upper(),))
+
+
+def set_request_status(rid, status):
+    with db() as c:
+        c.execute("UPDATE requests SET status=?, updated_at=? WHERE request_id=?", (status, now_str(), rid))
+
+
+def respond_to_request(rid, donor_id, response):
+    with db() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO responses(request_id,donor_id,response,created_at) VALUES (?,?,?,?)",
+            (rid, donor_id, response, now_str()),
+        )
+        if response == "Accepted":
+            c.execute(
+                "UPDATE requests SET status='Accepted', updated_at=? WHERE request_id=? "
+                "AND status IN ('Pending','Donor Contacted')",
+                (now_str(), rid),
+            )
+
+
+def get_stats():
+    with db() as c:
+        total = c.execute("SELECT COUNT(*) FROM donors").fetchone()[0]
+        avail = c.execute("SELECT COUNT(*) FROM donors WHERE available=1").fetchone()[0]
+        active = c.execute(
+            "SELECT COUNT(*) FROM requests WHERE status IN ('Pending','Donor Contacted','Accepted')"
+        ).fetchone()[0]
+        done = c.execute("SELECT COUNT(*) FROM requests WHERE status='Completed'").fetchone()[0]
+        groups = {r[0]: r[1] for r in c.execute("SELECT blood_group, COUNT(*) FROM donors GROUP BY blood_group")}
+        by_status = {r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM requests GROUP BY status")}
+    return {
+        "total": total, "available": avail, "active": active, "completed": done,
+        "groups": {g: groups.get(g, 0) for g in BLOOD_GROUPS},
+        "by_status": {s: by_status.get(s, 0) for s in STATUSES},
+    }
+
+
+# ----------------------------------------------------------------------------
+# STYLING
+# ----------------------------------------------------------------------------
+CSS = """
+:root{
+  --red:#C62828; --red-dark:#8E1B1B; --ink:#1F2937; --muted:#4B5563;
+  --bg:#F4F6FA; --card:#FFFFFF; --line:#E5E7EB; --soft:#FDECEC;
+}
+html, body, .stApp{background:var(--bg) !important; font-family:"Segoe UI",system-ui,-apple-system,Roboto,Arial,sans-serif;}
+#MainMenu, footer{visibility:hidden;}
+[data-testid="stHeader"]{background:transparent;}
+.block-container{padding-top:2rem; padding-bottom:3rem; max-width:1200px;}
+
+/* ---------- readable text in main area ---------- */
+[data-testid="stMain"] :is(h1,h2,h3,h4,h5,h6,p,li,label,legend){color:var(--ink);}
+[data-testid="stMain"] [data-testid="stCaptionContainer"] *{color:var(--muted) !important;}
+[data-testid="stMain"] h3{font-weight:800; letter-spacing:-.01em;}
+
+/* ---------- inputs ---------- */
+[data-baseweb="input"], [data-baseweb="base-input"], [data-baseweb="textarea"], [data-baseweb="select"] > div{
+  background:#FFFFFF !important; border-radius:10px !important;}
+[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div{border:1px solid #CBD5E1 !important;}
+[data-baseweb="input"]:focus-within, [data-baseweb="textarea"]:focus-within, [data-baseweb="select"] > div:focus-within{
+  border-color:var(--red) !important; box-shadow:0 0 0 3px rgba(198,40,40,.15) !important;}
+[data-baseweb="input"] input, [data-baseweb="textarea"] textarea, textarea, input,
+[data-baseweb="select"] div, [data-baseweb="select"] span{color:#111827 !important; -webkit-text-fill-color:#111827 !important;}
+input::placeholder, textarea::placeholder{color:#6B7280 !important; -webkit-text-fill-color:#6B7280 !important;}
+[data-baseweb="popover"] > div, [data-baseweb="menu"], ul[role="listbox"]{background:#FFFFFF !important;}
+li[role="option"], li[role="option"] *{color:#111827 !important;}
+li[role="option"]:hover, li[aria-selected="true"]{background:#FDECEC !important;}
+
+/* ---------- buttons (main) ---------- */
+[data-testid="stMain"] button[data-testid="stBaseButton-secondary"],
+[data-testid="stMain"] button[data-testid="stBaseButton-secondaryFormSubmit"]{
+  background:#FFFFFF; border:1px solid #CBD5E1; border-radius:10px; font-weight:600;}
+[data-testid="stMain"] button[data-testid="stBaseButton-secondary"]:hover{border-color:var(--red);}
+[data-testid="stMain"] button[data-testid^="stBaseButton-primary"]{
+  background:linear-gradient(135deg,#D32F2F,#A31717); border:none; border-radius:10px; font-weight:700;
+  box-shadow:0 6px 16px rgba(198,40,40,.28);}
+[data-testid="stMain"] button[data-testid^="stBaseButton-primary"] p{color:#FFFFFF !important;}
+[data-testid="stMain"] button[data-testid^="stBaseButton-primary"]:hover{filter:brightness(1.06);}
+
+/* ---------- forms, tabs, expanders, alerts ---------- */
+[data-testid="stForm"]{background:var(--card); border:1px solid var(--line); border-radius:18px; padding:1.4rem 1.4rem .6rem;
+  box-shadow:0 8px 24px rgba(17,24,39,.05);}
+button[data-baseweb="tab"] p{font-weight:600;}
+[data-testid="stMain"] button[aria-selected="true"] p{color:var(--red) !important;}
+[data-testid="stExpander"]{background:var(--card); border:1px solid var(--line) !important; border-radius:14px;}
+[data-testid="stAlert"]{border-radius:12px;}
+[data-testid="stChatMessage"]{background:var(--card); border:1px solid var(--line); border-radius:16px; padding:.8rem 1rem;}
+[data-testid="stChatInput"]{background:#FFFFFF; border-radius:14px;}
+
+/* ---------- hero ---------- */
+.hero{background:linear-gradient(120deg,#7F1D1D 0%,#B91C1C 55%,#DC2626 100%); border-radius:22px; padding:34px 38px;
+  margin-bottom:22px; box-shadow:0 14px 34px rgba(153,27,27,.28); position:relative; overflow:hidden;}
+.hero:after{content:"🩸"; position:absolute; right:30px; top:10px; font-size:140px; opacity:.13;}
+.hero, .hero div{color:#FFFFFF !important;}
+.hero .hero-title{font-size:2.1rem; font-weight:800; letter-spacing:-.02em; line-height:1.15;}
+.hero .hero-sub{font-size:1.05rem; margin-top:10px; max-width:640px; opacity:.95; line-height:1.5;}
+.hero .hero-tag{display:inline-block; margin-top:16px; padding:6px 14px; border-radius:999px;
+  background:rgba(255,255,255,.18); font-weight:600; font-size:.88rem;}
+
+.page-head{display:flex; align-items:center; gap:16px; margin-bottom:18px;}
+.page-head .ph-ic{width:54px; height:54px; border-radius:16px; background:var(--soft); display:flex; align-items:center;
+  justify-content:center; font-size:26px; border:1px solid #F8CACA;}
+.page-head .ph-t{font-size:1.65rem; font-weight:800; color:#111827 !important; letter-spacing:-.015em; line-height:1.2;}
+.page-head .ph-s{font-size:.98rem; color:#4B5563 !important; margin-top:2px;}
+
+/* ---------- cards ---------- */
+.mcard{background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px 20px;
+  box-shadow:0 6px 18px rgba(17,24,39,.05); display:flex; align-items:center; gap:14px;}
+.mcard .ic{width:50px; height:50px; border-radius:14px; background:var(--soft); display:flex; align-items:center;
+  justify-content:center; font-size:24px;}
+.mcard .val{font-size:1.9rem; font-weight:800; color:#111827 !important; line-height:1;}
+.mcard .lbl{font-size:.88rem; color:#4B5563 !important; margin-top:4px;}
+
+.step{background:var(--card); border:1px solid var(--line); border-left:5px solid var(--red); border-radius:14px;
+  padding:14px 16px; margin-bottom:12px;}
+.step .st-t{font-weight:700; color:#111827 !important;}
+.step .st-d{font-size:.92rem; color:#4B5563 !important; margin-top:3px;}
+
+.note{background:#FFF7ED; border:1px solid #FED7AA; color:#7C2D12 !important; border-radius:12px; padding:12px 16px;
+  font-size:.9rem; margin:10px 0 16px;}
+.note b{color:#7C2D12 !important;}
+
+.grid{display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:14px; margin-top:8px;}
+.dcard{background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px; display:flex; gap:14px;
+  align-items:flex-start; box-shadow:0 6px 16px rgba(17,24,39,.05);}
+.dcard .bgbadge{min-width:56px; height:56px; border-radius:14px; background:linear-gradient(135deg,#D32F2F,#8E1B1B);
+  color:#FFFFFF !important; font-weight:800; font-size:1.2rem; display:flex; align-items:center; justify-content:center;}
+.dcard .nm{font-weight:700; font-size:1.05rem; color:#111827 !important;}
+.dcard .meta{font-size:.88rem; color:#4B5563 !important; margin-top:3px; line-height:1.5;}
+.dcard .contact{margin-top:8px; font-size:.92rem; color:#1F2937 !important; font-weight:600;}
+.dcard a{color:#B91C1C !important; text-decoration:none; font-weight:700; margin-right:12px;}
+
+.badge{display:inline-block; padding:3px 10px; border-radius:999px; font-size:.78rem; font-weight:700; margin:6px 6px 0 0;}
+.b-ok{background:#DCFCE7; color:#166534 !important;}
+.b-warn{background:#FEF3C7; color:#92400E !important;}
+.b-crit{background:#FEE2E2; color:#991B1B !important;}
+.b-info{background:#DBEAFE; color:#1E40AF !important;}
+.b-gray{background:#E5E7EB; color:#374151 !important;}
+
+.rid-card{background:linear-gradient(135deg,#FFFFFF,#FFF5F5); border:2px dashed #E57373; border-radius:18px;
+  padding:20px 24px; margin:14px 0;}
+.rid-card .r1{font-size:.95rem; color:#4B5563 !important;}
+.rid-card .r2{font-size:2rem; font-weight:800; color:#B91C1C !important; letter-spacing:.06em;}
+.rid-card .r3{font-size:.9rem; color:#4B5563 !important;}
+
+.reqbox{background:var(--card); border:1px solid var(--line); border-radius:16px; padding:16px 18px; margin-bottom:12px;}
+.reqbox .rt{font-weight:700; color:#111827 !important; font-size:1.02rem;}
+.reqbox .rm{font-size:.9rem; color:#4B5563 !important; margin-top:4px; line-height:1.6;}
+
+.timeline{display:flex; gap:0; margin:18px 0 8px;}
+.timeline .tstep{flex:1; text-align:center; position:relative;}
+.timeline .tstep:not(:last-child):after{content:""; position:absolute; top:17px; left:50%; width:100%; height:3px; background:#E5E7EB; z-index:0;}
+.timeline .tstep.done:not(:last-child):after{background:#C62828;}
+.timeline .dot{width:36px; height:36px; border-radius:50%; background:#E5E7EB; color:#6B7280 !important; font-weight:800;
+  display:flex; align-items:center; justify-content:center; margin:0 auto; position:relative; z-index:1;}
+.timeline .tstep.done .dot{background:#C62828; color:#FFFFFF !important;}
+.timeline .tl{font-size:.85rem; margin-top:8px; color:#4B5563 !important; font-weight:600;}
+.timeline .tstep.done .tl{color:#111827 !important;}
+
+/* ---------- sidebar ---------- */
+[data-testid="stSidebar"]{background:linear-gradient(185deg,#6B1414 0%,#9B1C1C 48%,#7F1D1D 100%);}
+[data-testid="stSidebar"] > div{padding-top:.5rem;}
+[data-testid="stSidebar"] :is(p,span,div,label,h1,h2,h3){color:#FFFFFF;}
+.brand{display:flex; align-items:center; gap:12px; padding:14px 6px 6px;}
+.brand .logo{width:46px; height:46px; border-radius:14px; background:#FFFFFF; display:flex; align-items:center;
+  justify-content:center; font-size:24px; box-shadow:0 6px 14px rgba(0,0,0,.25);}
+.brand .bt{font-size:1.25rem; font-weight:800; color:#FFFFFF !important; line-height:1.1;}
+.brand .bs{font-size:.78rem; color:#FECACA !important;}
+.side-label{font-size:.78rem; font-weight:700; color:#FECACA !important; margin:20px 4px 8px; letter-spacing:.02em;}
+.side-foot{font-size:.8rem; color:#FECACA !important; margin-top:26px; padding:12px 14px; border-radius:12px;
+  background:rgba(0,0,0,.18); line-height:1.5;}
+
+[data-testid="stSidebar"] .stButton, [data-testid="stSidebar"] .stButton > button{width:100%;}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]{
+  background:rgba(255,255,255,.10) !important; border:1px solid rgba(255,255,255,.28) !important; border-radius:12px;
+  justify-content:flex-start; padding:.6rem 1rem; min-height:46px;}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] p{color:#FFFFFF !important; font-weight:600; font-size:.98rem;}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]:hover{background:rgba(255,255,255,.22) !important;}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"]{
+  background:#FFFFFF !important; border:1px solid #FFFFFF !important; border-radius:12px; justify-content:flex-start;
+  padding:.6rem 1rem; min-height:46px; box-shadow:0 6px 16px rgba(0,0,0,.22) !important;}
+[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] p{color:#991B1B !important; font-weight:800; font-size:.98rem;}
+
+/* two quick-action buttons */
+[data-testid="stSidebar"] .st-key-cta_request button{
+  background:#FFFFFF !important; border:none !important; min-height:54px; justify-content:center;
+  box-shadow:0 8px 20px rgba(0,0,0,.28) !important;}
+[data-testid="stSidebar"] .st-key-cta_request button p{color:#B91C1C !important; font-weight:800; font-size:1.05rem;}
+[data-testid="stSidebar"] .st-key-cta_donate button{
+  background:linear-gradient(135deg,#FBBF24,#F59E0B) !important; border:none !important; min-height:54px; justify-content:center;
+  box-shadow:0 8px 20px rgba(0,0,0,.28) !important;}
+[data-testid="stSidebar"] .st-key-cta_donate button p{color:#451A03 !important; font-weight:800; font-size:1.05rem;}
+[data-testid="stSidebar"] .st-key-cta_request, [data-testid="stSidebar"] .st-key-cta_donate{margin-bottom:10px;}
+"""
+
+
+def inject_css():
+    st.markdown(f"<style>{CSS}</style>", unsafe_allow_html=True)
+
+
+def page_header(icon, title, subtitle):
+    st.markdown(
+        f'<div class="page-head"><div class="ph-ic">{icon}</div><div><div class="ph-t">{e(title)}</div>'
+        f'<div class="ph-s">{e(subtitle)}</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def note_box(text=MEDICAL_NOTE):
+    st.markdown(f'<div class="note"><b>Important:</b> {e(text)}</div>', unsafe_allow_html=True)
+
+
+def urgency_badge(u):
+    cls = {"Critical": "b-crit", "Urgent": "b-warn"}.get(u, "b-info")
+    return f'<span class="badge {cls}">{e(u)}</span>'
+
+
+def status_badge(s):
+    cls = {"Completed": "b-ok", "Accepted": "b-ok", "Cancelled": "b-gray", "Donor Contacted": "b-info"}.get(s, "b-warn")
+    return f'<span class="badge {cls}">{e(s)}</span>'
+
+
+def status_timeline(status):
+    if status == "Cancelled":
+        return '<span class="badge b-gray">This request was cancelled</span>'
+    steps = ["Pending", "Donor Contacted", "Accepted", "Completed"]
+    idx = steps.index(status) if status in steps else 0
+    parts = []
+    for i, s in enumerate(steps):
+        done = "done" if i <= idx else ""
+        mark = "✓" if i <= idx else str(i + 1)
+        parts.append(f'<div class="tstep {done}"><div class="dot">{mark}</div><div class="tl">{e(s)}</div></div>')
+    return '<div class="timeline">' + "".join(parts) + "</div>"
+
+
+def donor_cards_html(donors, reveal, requested_bg=None):
+    cards = []
+    for d in donors:
+        badges = '<span class="badge b-ok">Available</span>'
+        if d.get("same_area"):
+            badges += '<span class="badge b-info">Same area</span>'
+        if requested_bg and d["blood_group"] != requested_bg:
+            badges += '<span class="badge b-warn">Compatible group – verify at blood bank</span>'
+        if reveal and d["consent_contact"]:
+            wa = "https://wa.me/92" + d["phone"][1:]
+            contact = (f'<a href="tel:{e(d["phone"])}">📞 {e(d["phone"])}</a>'
+                       f'<a href="{wa}" target="_blank">💬 WhatsApp</a>')
+        elif reveal and not d["consent_contact"]:
+            contact = "🔒 Donor has not shared contact details"
+        else:
+            contact = f'🔒 {e(mask_phone(d["phone"]))} (enter a Request ID to view)'
+        last = d["last_donation"] or "Not provided"
+        loc = e(d["city"]) + (f', {e(d["area"])}' if d["area"] else "")
+        cards.append(
+            f'<div class="dcard"><div class="bgbadge">{e(d["blood_group"])}</div><div>'
+            f'<div class="nm">{e(d["full_name"])}</div>'
+            f'<div class="meta">📍 {loc}<br>🗓️ Last donation: {e(last)}</div>'
+            f'<div>{badges}</div><div class="contact">{contact}</div></div></div>'
+        )
+    return '<div class="grid">' + "".join(cards) + "</div>"
+
+
+def request_box_html(r, show_contact=False):
+    loc = e(r["city"]) + (f', {e(r["area"])}' if r["area"] else "")
+    extra = f"<br>📞 {e(r['contact'])}" if show_contact else ""
+    notes = f"<br>📝 {e(r['notes'])}" if r.get("notes") else ""
+    return (
+        f'<div class="reqbox"><div class="rt">{e(r["blood_group"])} needed · {e(r["request_id"])}</div>'
+        f'<div>{urgency_badge(r["urgency"])}{status_badge(r["status"])}</div>'
+        f'<div class="rm">🏥 {e(r["hospital"])} — {loc}<br>🩸 Units required: {r["units"]}'
+        f'<br>👤 {e(r["patient_name"])}{extra}{notes}<br>🕒 {e(r["created_at"] or "")}</div></div>'
+    )
+
+
+def resolve_city(selected, other):
+    if selected == "Other":
+        return (other or "").strip().title()
+    return selected or ""
+
+
+def go(page):
+    st.session_state.page = page
+
+
+# ----------------------------------------------------------------------------
+# PAGES
+# ----------------------------------------------------------------------------
+def page_home():
+    s = get_stats()
+    st.markdown(
+        '<div class="hero"><div class="hero-title">BloodConnect AI – Pakistan</div>'
+        '<div class="hero-sub">Find blood donors faster. Register as a donor, post a blood request, '
+        'or simply tell our AI assistant what you need.</div>'
+        '<div class="hero-tag">Connecting Donors, Supporting Patients, Saving Lives.</div></div>',
+        unsafe_allow_html=True,
+    )
+    cols = st.columns(4)
+    for col, (icon, label, val) in zip(cols, [
+        ("🩸", "Registered Donors", s["total"]),
+        ("✅", "Available Donors", s["available"]),
+        ("🚨", "Active Requests", s["active"]),
+        ("🏁", "Completed Requests", s["completed"]),
+    ]):
+        col.markdown(
+            f'<div class="mcard"><div class="ic">{icon}</div><div><div class="val">{val}</div>'
+            f'<div class="lbl">{label}</div></div></div>',
+            unsafe_allow_html=True,
+        )
+    st.write("")
+    left, right = st.columns([3, 2], gap="large")
+    with left:
+        st.markdown("### Donors by blood group")
+        chart_df = pd.DataFrame({"Donors": list(s["groups"].values())}, index=list(s["groups"].keys()))
+        st.bar_chart(chart_df, color="#C62828", height=280)
+    with right:
+        st.markdown("### How it works")
+        for t, d in [
+            ("Request or register", "Patients post a request. Donors create a profile and set availability."),
+            ("Match", "Search by blood group and city, or ask the AI assistant in plain language."),
+            ("Connect and track", "Contact consenting donors and follow your request status."),
+        ]:
+            st.markdown(f'<div class="step"><div class="st-t">{t}</div><div class="st-d">{d}</div></div>',
+                        unsafe_allow_html=True)
+    st.markdown("### Recent blood requests")
+    recent = rows("SELECT request_id,blood_group,hospital,city,urgency,status,created_at FROM requests "
+                  "ORDER BY created_at DESC LIMIT 8")
+    if recent:
+        df = pd.DataFrame(recent).rename(columns={
+            "request_id": "Request ID", "blood_group": "Blood Group", "hospital": "Hospital", "city": "City",
+            "urgency": "Urgency", "status": "Status", "created_at": "Created"})
+        st.dataframe(df, hide_index=True)
+    else:
+        st.info("No requests yet. Use **Request Blood** in the sidebar to post the first one.")
+    note_box()
+
+
+def page_request():
+    page_header("🩸", "Request Blood", "Fill in the details and receive a Request ID to track your request.")
+    with st.form("request_form"):
+        c1, c2 = st.columns(2)
+        name = c1.text_input("Patient or representative name *", placeholder="Full name")
+        bg = c2.selectbox("Required blood group *", BLOOD_GROUPS, index=None, placeholder="Select blood group")
+        hospital = st.text_input("Hospital name *", placeholder="e.g. Allied Hospital")
+        c3, c4, c5 = st.columns(3)
+        city_sel = c3.selectbox("City *", CITIES, index=0)
+        city_other = c4.text_input("If city is 'Other'", placeholder="City name")
+        area = c5.text_input("Area / locality", placeholder="e.g. Madina Town")
+        c6, c7, c8 = st.columns(3)
+        units = c6.number_input("Units required *", min_value=1, max_value=20, value=1, step=1)
+        urgency = c7.selectbox("Urgency *", URGENCY, index=1)
+        contact = c8.text_input("Contact number *", placeholder="03XXXXXXXXX")
+        notes = st.text_area("Additional notes (optional)", placeholder="Ward, bed number, preferred timing...", height=90)
+        ok = st.checkbox("I confirm that the information provided is correct.")
+        submit = st.form_submit_button("Submit blood request", type="primary")
+
+    if submit:
+        errors = []
+        phone = normalize_phone(contact)
+        city = resolve_city(city_sel, city_other)
+        if len((name or "").strip()) < 3:
+            errors.append("Enter the patient or representative name.")
+        if not bg:
+            errors.append("Select the required blood group.")
+        if len((hospital or "").strip()) < 3:
+            errors.append("Enter the hospital name.")
+        if not city:
+            errors.append("Enter the city name.")
+        if not phone:
+            errors.append("Enter a valid Pakistani mobile number, e.g. 03001234567.")
+        if not ok:
+            errors.append("Please confirm that the information is correct.")
+        if errors:
+            for msg in errors:
+                st.error(msg)
+        else:
+            rid = create_request(name.strip(), bg, hospital.strip(), city, area.strip(), int(units),
+                                 urgency, phone, notes.strip())
+            st.session_state.last_request = rid
+
+    rid = st.session_state.get("last_request")
+    req = get_request(rid) if rid else None
+    if req:
+        st.markdown(
+            f'<div class="rid-card"><div class="r1">Your request has been submitted</div>'
+            f'<div class="r2">{e(req["request_id"])}</div>'
+            f'<div class="r3">Save this Request ID. Use it on the <b>Track Request</b> page and to view donor contacts.</div></div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown("### Matching donors")
+        inc = st.checkbox("Also show compatible blood groups (verify with blood bank)", key="req_inc")
+        donors = search_donors_db(req["blood_group"], req["city"], req["area"] or "", inc)
+        if donors:
+            st.markdown(donor_cards_html(donors, True, req["blood_group"]), unsafe_allow_html=True)
+        else:
+            st.info("No available donors found yet in this city. Please also contact nearby hospitals and blood banks.")
+        note_box()
+
+
+def page_donate():
+    page_header("🤝", "Become a Donor", "Register once, update your availability anytime, and help patients in need.")
+    with st.form("donor_form"):
+        c1, c2 = st.columns(2)
+        name = c1.text_input("Full name *", placeholder="Your full name")
+        bg = c2.selectbox("Blood group *", BLOOD_GROUPS, index=None, placeholder="Select blood group")
+        c3, c4, c5 = st.columns(3)
+        city_sel = c3.selectbox("City *", CITIES, index=0)
+        city_other = c4.text_input("If city is 'Other'", placeholder="City name")
+        area = c5.text_input("Area / locality", placeholder="e.g. Peoples Colony")
+        c6, c7 = st.columns(2)
+        phone = c6.text_input("Mobile number *", placeholder="03XXXXXXXXX")
+        last = c7.date_input("Last donation date", value=None, min_value=date(2000, 1, 1), max_value=today_date())
+        never = st.checkbox("I have never donated blood before")
+        c8, c9 = st.columns(2)
+        pin = c8.text_input("Create a 4–6 digit PIN *", type="password", help="Used to log in to the Donor Portal.")
+        pin2 = c9.text_input("Confirm PIN *", type="password")
+        available = st.toggle("I am currently available to donate", value=True)
+        consent_data = st.checkbox("I consent to BloodConnect AI using my information to match me with patients. *")
+        consent_contact = st.checkbox("I allow my phone number to be shown to patients with a valid blood request.")
+        submit = st.form_submit_button("Register as donor", type="primary")
+
+    if submit:
+        errors = []
+        norm = normalize_phone(phone)
+        city = resolve_city(city_sel, city_other)
+        if len((name or "").strip()) < 3:
+            errors.append("Enter your full name.")
+        if not bg:
+            errors.append("Select your blood group.")
+        if not city:
+            errors.append("Enter your city.")
+        if not norm:
+            errors.append("Enter a valid Pakistani mobile number, e.g. 03001234567.")
+        if not re.fullmatch(r"\d{4,6}", pin or ""):
+            errors.append("PIN must be 4 to 6 digits.")
+        elif pin != pin2:
+            errors.append("PINs do not match.")
+        if not consent_data:
+            errors.append("Your consent is required to register.")
+        if errors:
+            for msg in errors:
+                st.error(msg)
+        else:
+            ld = None if (never or not last) else last.isoformat()
+            donor_id, err = register_donor(name.strip(), bg, city, area.strip(), norm, ld,
+                                           available, consent_contact, pin)
+            if err:
+                st.error(err)
+            else:
+                st.success("Registration complete. Thank you for volunteering! "
+                           "Use the **Donor Portal** (phone + PIN) to update your profile or respond to requests.")
+                st.balloons()
+    note_box()
+
+
+def page_find():
+    page_header("🔍", "Find Donors", "Search available donors by blood group, city and area.")
+    with st.form("find_form"):
+        c1, c2, c3 = st.columns(3)
+        bg = c1.selectbox("Blood group *", BLOOD_GROUPS, index=None, placeholder="Select blood group")
+        city_sel = c2.selectbox("City *", CITIES, index=0)
+        city_other = c3.text_input("If city is 'Other'", placeholder="City name")
+        c4, c5 = st.columns(2)
+        area = c4.text_input("Area (optional)", placeholder="Prioritise donors from this area")
+        rid_in = c5.text_input("Request ID (to view contacts)", placeholder="BC-XXXXXX",
+                               help="Contact numbers are shown only with a valid, open Request ID.")
+        inc = st.checkbox("Include compatible blood groups (must be verified by a blood bank)")
+        go_btn = st.form_submit_button("Search donors", type="primary")
+
+    if go_btn:
+        city = resolve_city(city_sel, city_other)
+        if not bg or not city:
+            st.error("Select a blood group and city.")
+        else:
+            req = get_request(rid_in) if rid_in.strip() else None
+            reveal = bool(req and req["status"] in ACTIVE_STATUSES)
+            if rid_in.strip() and not req:
+                st.warning("Request ID not found. Contact numbers will stay hidden.")
+            elif req and not reveal:
+                st.warning("This request is closed. Contact numbers will stay hidden.")
+            donors = search_donors_db(bg, city, area, inc)
+            st.markdown(f"### {len(donors)} donor(s) found")
+            if donors:
+                st.markdown(donor_cards_html(donors, reveal, bg), unsafe_allow_html=True)
+            else:
+                st.info("No available donors match your search. Try compatible groups, a nearby city, "
+                        "or contact hospitals and blood banks directly.")
+    note_box()
+
+
+# ---------------------------- AI ASSISTANT -----------------------------------
+SYSTEM_PROMPT = """You are BloodConnect AI, the assistant of "BloodConnect AI – Pakistan", a blood donor matching platform.
+
+Rules:
+- Reply in the same language and script the user writes in (English, Urdu, or Roman Urdu).
+- Use the tools for every donor lookup, request creation and request tracking. Never invent donors, request IDs or statuses.
+- To search donors you need blood group and city. If either is missing, ask for it briefly.
+- To create a request you need: patient name, blood group, hospital, city, units, urgency (Normal/Urgent/Critical) and a contact number. Ask for missing items; never guess them.
+- create_blood_request only PREPARES a request. The user must press the Confirm button shown in the app. Tell the user to press it. Never say the request is submitted until the user confirms.
+- Search results are shown to the user as a table automatically. Summarise briefly; do not repeat every row.
+- You never see phone numbers. Contact details appear on the Find Donors page after entering a valid Request ID, only for donors who consented.
+- You are not a doctor: no diagnoses, no eligibility decisions. Compatibility and eligibility must be verified by a doctor or blood bank. Registered donors do not guarantee availability.
+- In emergencies, remind the user to also contact the hospital and local blood banks directly.
+- For general blood donation questions, give short, reliable, general information and suggest consulting a medical professional.
+- Be concise and friendly. Today's date is {today}."""
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "search_donors",
+        "description": "Search available, consenting donors by blood group and city (optionally area).",
+        "parameters": {"type": "object", "properties": {
+            "blood_group": {"type": "string", "enum": BLOOD_GROUPS, "description": "Required blood group, e.g. B+"},
+            "city": {"type": "string", "description": "City, e.g. Faisalabad"},
+            "area": {"type": "string", "description": "Optional area/locality"},
+            "include_compatible": {"type": "boolean", "description": "Also include medically compatible groups"},
+        }, "required": ["blood_group", "city"]}}},
+    {"type": "function", "function": {
+        "name": "find_donors_by_city",
+        "description": "List available donors in a city, optionally filtered by blood group. Use when blood group is not specified.",
+        "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"},
+            "blood_group": {"type": "string", "enum": BLOOD_GROUPS},
+        }, "required": ["city"]}}},
+    {"type": "function", "function": {
+        "name": "create_blood_request",
+        "description": "Prepare a new blood request. The user must confirm in the UI before it is saved.",
+        "parameters": {"type": "object", "properties": {
+            "patient_name": {"type": "string"},
+            "blood_group": {"type": "string", "enum": BLOOD_GROUPS},
+            "hospital": {"type": "string"},
+            "city": {"type": "string"},
+            "area": {"type": "string"},
+            "units": {"type": "integer", "minimum": 1, "maximum": 20},
+            "urgency": {"type": "string", "enum": URGENCY},
+            "contact": {"type": "string", "description": "Pakistani mobile number"},
+            "notes": {"type": "string"},
+        }, "required": ["patient_name", "blood_group", "hospital", "city", "units", "urgency", "contact"]}}},
+    {"type": "function", "function": {
+        "name": "track_request",
+        "description": "Get the status of a blood request by Request ID (format BC-XXXXXX).",
+        "parameters": {"type": "object", "properties": {"request_id": {"type": "string"}},
+                       "required": ["request_id"]}}},
+]
+
+
+def donor_public_view(d):
+    return {
+        "name": d["full_name"], "blood_group": d["blood_group"], "city": d["city"],
+        "area": d["area"] or "", "last_donation": d["last_donation"] or "not provided",
+        "same_area": d.get("same_area", False),
+    }
+
+
+def donor_table_rows(donors):
+    return [{"Name": d["full_name"], "Blood Group": d["blood_group"], "City": d["city"], "Area": d["area"] or "-",
+             "Last Donation": d["last_donation"] or "-", "Contact": "Hidden (use Request ID)"} for d in donors]
+
+
+def execute_tool(name, raw_args, ctx):
+    try:
+        args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args or {})
+    except json.JSONDecodeError:
+        return {"error": "Tool arguments were not valid JSON."}
+    try:
+        if name == "search_donors":
+            bg = normalize_bg(args.get("blood_group"))
+            city = (args.get("city") or "").strip()
+            if not bg or not city:
+                return {"error": "A valid blood group and city are required."}
+            donors = search_donors_db(bg, city, args.get("area") or "", bool(args.get("include_compatible")))
+            if donors:
+                ctx["tables"].append(donor_table_rows(donors))
+            return {"count": len(donors), "blood_group": bg, "city": city,
+                    "donors": [donor_public_view(d) for d in donors[:10]],
+                    "note": "Compatibility and eligibility must be verified by a blood bank/doctor."}
+
+        if name == "find_donors_by_city":
+            city = (args.get("city") or "").strip()
+            if not city:
+                return {"error": "City is required."}
+            bg = normalize_bg(args.get("blood_group"))
+            if bg:
+                donors = search_donors_db(bg, city)
+            else:
+                donors = rows("SELECT * FROM donors WHERE available=1 AND consent_data=1 AND LOWER(city)=LOWER(?) "
+                              "ORDER BY blood_group, full_name LIMIT 30", (city,))
+            if donors:
+                ctx["tables"].append(donor_table_rows(donors))
+            counts = {}
+            for d in donors:
+                counts[d["blood_group"]] = counts.get(d["blood_group"], 0) + 1
+            return {"city": city, "count": len(donors), "by_blood_group": counts,
+                    "donors": [donor_public_view(d) for d in donors[:10]]}
+
+        if name == "create_blood_request":
+            bg = normalize_bg(args.get("blood_group"))
+            phone = normalize_phone(args.get("contact", ""))
+            urgency = (args.get("urgency") or "Normal").strip().capitalize()
+            try:
+                units = int(args.get("units", 1))
+            except (TypeError, ValueError):
+                units = 0
+            problems = []
+            if len((args.get("patient_name") or "").strip()) < 3:
+                problems.append("patient_name")
+            if not bg:
+                problems.append("blood_group")
+            if len((args.get("hospital") or "").strip()) < 3:
+                problems.append("hospital")
+            if not (args.get("city") or "").strip():
+                problems.append("city")
+            if not phone:
+                problems.append("contact (must be a Pakistani mobile number like 03001234567)")
+            if urgency not in URGENCY:
+                problems.append("urgency (Normal/Urgent/Critical)")
+            if not 1 <= units <= 20:
+                problems.append("units (1-20)")
+            if problems:
+                return {"status": "missing_or_invalid", "fields": problems}
+            st.session_state.pending_request = {
+                "patient_name": args["patient_name"].strip(), "blood_group": bg,
+                "hospital": args["hospital"].strip(), "city": args["city"].strip().title(),
+                "area": (args.get("area") or "").strip(), "units": units, "urgency": urgency,
+                "contact": phone, "notes": (args.get("notes") or "").strip(),
+            }
+            return {"status": "awaiting_user_confirmation",
+                    "message": "Request prepared. Ask the user to press the Confirm button in the app. Not submitted yet."}
+
+        if name == "track_request":
+            req = get_request(args.get("request_id", ""))
+            if not req:
+                return {"found": False, "message": "No request found with this ID."}
+            accepted = one("SELECT COUNT(*) n FROM responses WHERE request_id=? AND response='Accepted'",
+                           (req["request_id"],))["n"]
+            return {"found": True, "request_id": req["request_id"], "status": req["status"],
+                    "blood_group": req["blood_group"], "hospital": req["hospital"], "city": req["city"],
+                    "units": req["units"], "urgency": req["urgency"], "donors_accepted": accepted,
+                    "created_at": req["created_at"]}
+        return {"error": f"Unknown tool {name}"}
+    except Exception as exc:  # keep the agent alive on tool errors
+        return {"error": f"Tool failed: {exc}"}
+
+
+def run_agent(history, user_text):
+    api_key = get_secret("GROQ_API_KEY")
+    if Groq is None:
+        return "The `groq` package is not installed. Add it to requirements.txt.", []
+    if not api_key:
+        return ("The AI assistant is not configured yet. Add `GROQ_API_KEY` to Streamlit Secrets "
+                "(or the environment) and reload."), []
+
+    client = Groq(api_key=api_key)
+    model = get_secret("GROQ_MODEL", DEFAULT_MODEL)
+    messages = [{"role": "system", "content": SYSTEM_PROMPT.format(today=today_date().isoformat())}]
+    messages += [{"role": m["role"], "content": m["content"]} for m in history[-12:]]
+    messages.append({"role": "user", "content": user_text})
+    ctx = {"tables": []}
+
+    for _ in range(5):
+        resp = None
+        for attempt in range(2):
+            try:
+                resp = client.chat.completions.create(
+                    model=model, messages=messages, tools=TOOLS, tool_choice="auto",
+                    temperature=0.2, max_tokens=900,
+                )
+                break
+            except Exception as exc:
+                if attempt == 1:
+                    return f"Sorry, the AI service had a problem ({type(exc).__name__}). Please try again.", ctx["tables"]
+        msg = resp.choices[0].message
+        if not msg.tool_calls:
+            return (msg.content or "I could not generate a reply. Please rephrase.").strip(), ctx["tables"]
+        messages.append({
+            "role": "assistant", "content": msg.content or "",
+            "tool_calls": [{"id": tc.id, "type": "function",
+                            "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
+                           for tc in msg.tool_calls],
+        })
+        for tc in msg.tool_calls:
+            result = execute_tool(tc.function.name, tc.function.arguments, ctx)
+            messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.function.name,
+                             "content": json.dumps(result, ensure_ascii=False, default=str)})
+    return "I could not finish that request. Please try again with more details.", ctx["tables"]
+
+
+def render_pending_request():
+    p = st.session_state.get("pending_request")
+    if not p:
+        return
+    loc = e(p["city"]) + (f', {e(p["area"])}' if p["area"] else "")
+    st.markdown(
+        f'<div class="reqbox"><div class="rt">Please confirm this blood request</div>'
+        f'<div class="rm">👤 {e(p["patient_name"])}<br>🩸 {e(p["blood_group"])} · {p["units"]} unit(s) · {e(p["urgency"])}'
+        f'<br>🏥 {e(p["hospital"])} — {loc}<br>📞 {e(p["contact"])}'
+        f'{"<br>📝 " + e(p["notes"]) if p["notes"] else ""}</div></div>',
+        unsafe_allow_html=True,
+    )
+    c1, c2, _ = st.columns([1.3, 1, 3])
+    if c1.button("✅ Confirm and submit", key="pend_ok", type="primary"):
+        rid = create_request(p["patient_name"], p["blood_group"], p["hospital"], p["city"], p["area"],
+                             p["units"], p["urgency"], p["contact"], p["notes"])
+        st.session_state.pending_request = None
+        st.session_state.chat.append({"role": "assistant", "tables": [],
+                                      "content": f"✅ Your blood request has been submitted. **Request ID: {rid}**. "
+                                                 "Use it on the Track Request page, and in Find Donors to view contacts."})
+        st.rerun()
+    if c2.button("✖ Cancel", key="pend_cancel"):
+        st.session_state.pending_request = None
+        st.session_state.chat.append({"role": "assistant", "tables": [],
+                                      "content": "The request was cancelled. Nothing was saved."})
+        st.rerun()
+
+
+def queue_prompt(text):
+    st.session_state.queued_prompt = text
+
+
+def page_ai():
+    page_header("🤖", "AI Blood Donation Assistant",
+                "Ask in English, Urdu or Roman Urdu. Example: “I need B positive blood in Faisalabad.”")
+    if "chat" not in st.session_state:
+        st.session_state.chat = [{
+            "role": "assistant", "tables": [],
+            "content": "Assalam o Alaikum! 👋 I can search donors, prepare a blood request, or track a Request ID. "
+                       "What do you need today?"}]
+    if not get_secret("GROQ_API_KEY"):
+        st.warning("AI is not configured: add `GROQ_API_KEY` in Streamlit Secrets to enable the assistant.")
+
+    q1, q2, q3, q4 = st.columns(4)
+    q1.button("B+ in Faisalabad", on_click=queue_prompt, args=("I need B positive blood in Faisalabad.",), key="q1")
+    q2.button("O- donors in Lahore", on_click=queue_prompt, args=("Find O negative donors in Lahore.",), key="q2")
+    q3.button("Create a request", on_click=queue_prompt, args=("I want to create a blood request.",), key="q3")
+    q4.button("Clear chat", on_click=lambda: st.session_state.pop("chat", None), key="q4")
+
+    for m in st.session_state.get("chat", []):
+        with st.chat_message(m["role"], avatar="🩸" if m["role"] == "assistant" else "🧑"):
+            st.markdown(m["content"])
+            for tbl in m.get("tables", []):
+                st.dataframe(pd.DataFrame(tbl), hide_index=True)
+
+    render_pending_request()
+
+    prompt = st.chat_input("Type your message...")
+    if st.session_state.get("queued_prompt"):
+        prompt = st.session_state.pop("queued_prompt")
+    if prompt:
+        st.session_state.chat.append({"role": "user", "content": prompt, "tables": []})
+        with st.spinner("BloodConnect AI is working..."):
+            reply, tables = run_agent(st.session_state.chat[:-1], prompt)
+        st.session_state.chat.append({"role": "assistant", "content": reply, "tables": tables})
+        st.rerun()
+    note_box()
+
+
+# ---------------------------- TRACK -------------------------------------------
+def page_track():
+    page_header("📍", "Track Request", "Enter your Request ID to see the current status.")
+    with st.form("track_form"):
+        rid_in = st.text_input("Request ID", value=st.session_state.get("track_id", ""), placeholder="e.g. BC-3F9A2C")
+        go_btn = st.form_submit_button("Track request", type="primary")
+    if go_btn:
+        st.session_state.track_id = rid_in.strip().upper()
+    rid = st.session_state.get("track_id")
+    if not rid:
+        st.info("Enter the Request ID you received after submitting your request.")
+        return
+    req = get_request(rid)
+    if not req:
+        st.error("No request found with this ID. Please check it and try again.")
+        return
+    accepted = one("SELECT COUNT(*) n FROM responses WHERE request_id=? AND response='Accepted'", (req["request_id"],))["n"]
+    st.markdown(request_box_html(req, show_contact=True), unsafe_allow_html=True)
+    st.markdown(status_timeline(req["status"]), unsafe_allow_html=True)
+    if accepted:
+        st.success(f"{accepted} donor(s) have accepted this request. Open Find Donors with your Request ID to view contacts.")
+    if req["status"] in ACTIVE_STATUSES:
+        st.markdown("### Update status")
+        with st.form("status_form"):
+            new = st.selectbox("New status", ["Donor Contacted", "Completed", "Cancelled"])
+            upd = st.form_submit_button("Update status", type="primary")
+        if upd:
+            set_request_status(req["request_id"], new)
+            st.rerun()
+    note_box()
+
+
+# ---------------------------- DONOR PORTAL ------------------------------------
+def page_portal():
+    page_header("👤", "Donor Portal", "Manage your profile and respond to blood requests.")
+    donor_id = st.session_state.get("donor_id")
+    if not donor_id:
+        with st.form("portal_login"):
+            phone = st.text_input("Registered mobile number", placeholder="03XXXXXXXXX")
+            pin = st.text_input("PIN", type="password")
+            ok = st.form_submit_button("Log in", type="primary")
+        if ok:
+            if st.session_state.get("login_fail", 0) >= 5:
+                st.error("Too many failed attempts. Please reload the page and try again later.")
+            else:
+                d = login_donor(normalize_phone(phone) or "", pin)
+                if d:
+                    st.session_state.donor_id = d["id"]
+                    st.session_state.login_fail = 0
+                    st.rerun()
+                else:
+                    st.session_state.login_fail = st.session_state.get("login_fail", 0) + 1
+                    st.error("Incorrect mobile number or PIN.")
+        st.caption("Not registered yet? Use **Become a Donor** in the sidebar.")
+        return
+
+    donor = get_donor(donor_id)
+    if not donor:
+        st.session_state.pop("donor_id", None)
+        st.rerun()
+    top1, top2 = st.columns([4, 1])
+    top1.markdown(
+        f'<div class="reqbox"><div class="rt">Welcome, {e(donor["full_name"])}</div>'
+        f'<div class="rm">🩸 {e(donor["blood_group"])} · 📍 {e(donor["city"])}'
+        f'{", " + e(donor["area"]) if donor["area"] else ""} · '
+        f'{"Available" if donor["available"] else "Not available"}</div></div>',
+        unsafe_allow_html=True,
+    )
+    if top2.button("Log out", key="logout"):
+        st.session_state.pop("donor_id", None)
+        st.rerun()
+
+    tab1, tab2 = st.tabs(["Requests for me", "My profile"])
+    with tab1:
+        recipients = [r for r, can in RECIPIENT_CAN_RECEIVE_FROM.items() if donor["blood_group"] in can]
+        ph = ",".join("?" * len(recipients))
+        open_reqs = rows(
+            f"SELECT * FROM requests WHERE status IN ('Pending','Donor Contacted') AND blood_group IN ({ph}) "
+            f"AND LOWER(city)=LOWER(?) ORDER BY created_at DESC",
+            (*recipients, donor["city"]),
+        )
+        done = {r["request_id"]: r["response"] for r in
+                rows("SELECT request_id, response FROM responses WHERE donor_id=?", (donor["id"],))}
+        todo = [r for r in open_reqs if r["request_id"] not in done]
+        if not donor["available"]:
+            st.info("You are marked as not available. Turn availability on in **My profile** to be listed in searches.")
+        if not todo:
+            st.info("No new requests match your blood group and city right now.")
+        for r in todo:
+            st.markdown(request_box_html(r, show_contact=False), unsafe_allow_html=True)
+            c1, c2, _ = st.columns([1, 1, 3])
+            if c1.button("✅ Accept", key=f"acc_{r['request_id']}", type="primary"):
+                respond_to_request(r["request_id"], donor["id"], "Accepted")
+                st.rerun()
+            if c2.button("Decline", key=f"dec_{r['request_id']}"):
+                respond_to_request(r["request_id"], donor["id"], "Declined")
+                st.rerun()
+        accepted_ids = [rid for rid, resp in done.items() if resp == "Accepted"]
+        if accepted_ids:
+            st.markdown("### Requests you accepted")
+            for rid in accepted_ids:
+                r = get_request(rid)
+                if r:
+                    st.markdown(request_box_html(r, show_contact=True), unsafe_allow_html=True)
+        note_box("Please coordinate directly with the hospital. Your eligibility to donate must be confirmed by medical staff.")
+
+    with tab2:
+        with st.form("profile_form"):
+            c1, c2 = st.columns(2)
+            area = c1.text_input("Area / locality", value=donor["area"] or "")
+            last_val = date.fromisoformat(donor["last_donation"]) if donor["last_donation"] else None
+            last = c2.date_input("Last donation date", value=last_val, min_value=date(2000, 1, 1),
+                                 max_value=today_date())
+            avail = st.toggle("I am currently available to donate", value=bool(donor["available"]))
+            cc = st.checkbox("Show my phone number to patients with a valid request",
+                             value=bool(donor["consent_contact"]))
+            save = st.form_submit_button("Save profile", type="primary")
+        if save:
+            with db() as c:
+                c.execute("UPDATE donors SET area=?, last_donation=?, available=?, consent_contact=? WHERE id=?",
+                          (area.strip(), last.isoformat() if last else None, int(avail), int(cc), donor["id"]))
+            st.success("Profile updated.")
+            st.rerun()
+        with st.expander("Delete my donor profile"):
+            st.caption("This permanently removes your data from BloodConnect AI.")
+            sure = st.checkbox("I understand and want to delete my profile", key="del_sure")
+            if st.button("Delete my profile", key="del_btn", disabled=not sure):
+                with db() as c:
+                    c.execute("DELETE FROM responses WHERE donor_id=?", (donor["id"],))
+                    c.execute("DELETE FROM donors WHERE id=?", (donor["id"],))
+                st.session_state.pop("donor_id", None)
+                st.rerun()
+
+
+# ---------------------------- ADMIN -------------------------------------------
+def page_admin():
+    page_header("🛡️", "Admin Panel", "Manage donors and blood requests. Access is password protected.")
+    admin_pw = get_secret("ADMIN_PASSWORD")
+    using_default = not admin_pw
+    admin_pw = admin_pw or "admin123"
+
+    if not st.session_state.get("admin_ok"):
+        with st.form("admin_login"):
+            pw = st.text_input("Admin password", type="password")
+            ok = st.form_submit_button("Log in", type="primary")
+        if using_default:
+            st.warning("No ADMIN_PASSWORD secret is set. The temporary password is `admin123`. Change it before deploying.")
+        if ok:
+            if st.session_state.get("admin_fail", 0) >= 5:
+                st.error("Too many failed attempts. Reload the page to try again.")
+            elif hmac.compare_digest(pw.encode(), str(admin_pw).encode()):
+                st.session_state.admin_ok = True
+                st.session_state.admin_fail = 0
+                st.rerun()
+            else:
+                st.session_state.admin_fail = st.session_state.get("admin_fail", 0) + 1
+                st.error("Incorrect password.")
+        return
+
+    if st.button("Log out", key="admin_logout"):
+        st.session_state.admin_ok = False
+        st.rerun()
+
+    s = get_stats()
+    cols = st.columns(4)
+    for col, (icon, label, val) in zip(cols, [
+        ("🩸", "Total donors", s["total"]), ("✅", "Available donors", s["available"]),
+        ("🚨", "Active requests", s["active"]), ("🏁", "Completed", s["completed"])]):
+        col.markdown(f'<div class="mcard"><div class="ic">{icon}</div><div><div class="val">{val}</div>'
+                     f'<div class="lbl">{label}</div></div></div>', unsafe_allow_html=True)
+    st.write("")
+    t1, t2, t3 = st.tabs(["Requests", "Donors", "Statistics"])
+
+    with t1:
+        reqs = rows("SELECT * FROM requests ORDER BY flagged DESC, created_at DESC")
+        if reqs:
+            df = pd.DataFrame(reqs)
+            df["flagged"] = df["flagged"].map({1: "⚠ Review", 0: ""})
+            st.dataframe(df, hide_index=True)
+            st.download_button("Download requests (CSV)", df.to_csv(index=False).encode("utf-8"),
+                               "requests.csv", "text/csv")
+            with st.form("admin_req_form"):
+                st.markdown("**Update a request**")
+                c1, c2, c3 = st.columns(3)
+                rid = c1.selectbox("Request ID", [r["request_id"] for r in reqs])
+                status = c2.selectbox("Status", STATUSES)
+                flag = c3.selectbox("Review flag", ["Keep as is", "Flag as suspicious", "Clear flag"])
+                a1, a2 = st.columns(2)
+                save = a1.form_submit_button("Save changes", type="primary")
+                delete = a2.form_submit_button("Delete request")
+            if save:
+                with db() as c:
+                    c.execute("UPDATE requests SET status=?, updated_at=? WHERE request_id=?", (status, now_str(), rid))
+                    if flag != "Keep as is":
+                        c.execute("UPDATE requests SET flagged=? WHERE request_id=?", (1 if flag.startswith("Flag") else 0, rid))
+                st.rerun()
+            if delete:
+                with db() as c:
+                    c.execute("DELETE FROM responses WHERE request_id=?", (rid,))
+                    c.execute("DELETE FROM requests WHERE request_id=?", (rid,))
+                st.rerun()
+        else:
+            st.info("No requests yet.")
+
+    with t2:
+        donors = rows("SELECT id,full_name,blood_group,city,area,phone,last_donation,available,consent_contact,created_at "
+                      "FROM donors ORDER BY created_at DESC")
+        if donors:
+            df = pd.DataFrame(donors)
+            st.dataframe(df, hide_index=True)
+            st.download_button("Download donors (CSV)", df.to_csv(index=False).encode("utf-8"), "donors.csv", "text/csv")
+            with st.form("admin_donor_form"):
+                st.markdown("**Manage a donor**")
+                c1, c2 = st.columns(2)
+                did = c1.selectbox("Donor", [f'{d["id"]} – {d["full_name"]} ({d["blood_group"]})' for d in donors])
+                act = c2.selectbox("Action", ["Mark available", "Mark unavailable", "Delete donor"])
+                go_btn = st.form_submit_button("Apply", type="primary")
+            if go_btn:
+                did_int = int(did.split(" – ")[0])
+                with db() as c:
+                    if act == "Delete donor":
+                        c.execute("DELETE FROM responses WHERE donor_id=?", (did_int,))
+                        c.execute("DELETE FROM donors WHERE id=?", (did_int,))
+                    else:
+                        c.execute("UPDATE donors SET available=? WHERE id=?", (1 if act == "Mark available" else 0, did_int))
+                st.rerun()
+        else:
+            st.info("No donors registered yet.")
+
+    with t3:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Donors by blood group**")
+            st.bar_chart(pd.DataFrame({"Donors": list(s["groups"].values())}, index=list(s["groups"].keys())),
+                         color="#C62828", height=260)
+        with c2:
+            st.markdown("**Requests by status**")
+            st.bar_chart(pd.DataFrame({"Requests": list(s["by_status"].values())}, index=list(s["by_status"].keys())),
+                         color="#1E40AF", height=260)
+
+
+# ----------------------------------------------------------------------------
+# SIDEBAR + ROUTER
+# ----------------------------------------------------------------------------
+NAV = {
+    "home": "🏠  Home Dashboard",
+    "find": "🔍  Find Donors",
+    "ai": "🤖  AI Assistant",
+    "track": "📍  Track Request",
+    "portal": "👤  Donor Portal",
+    "admin": "🛡️  Admin Panel",
+}
+ROUTES = {
+    "home": page_home, "request": page_request, "donate": page_donate, "find": page_find,
+    "ai": page_ai, "track": page_track, "portal": page_portal, "admin": page_admin,
+}
+
+
+def sidebar():
+    with st.sidebar:
+        st.markdown(
+            '<div class="brand"><div class="logo">🩸</div><div><div class="bt">BloodConnect AI</div>'
+            '<div class="bs">Pakistan</div></div></div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="side-label">QUICK ACTIONS</div>', unsafe_allow_html=True)
+        with st.container(key="cta_request"):
+            st.button("🩸  Request Blood", key="btn_request", on_click=go, args=("request",))
+        with st.container(key="cta_donate"):
+            st.button("🤝  Become a Donor", key="btn_donate", on_click=go, args=("donate",))
+        st.markdown('<div class="side-label">MENU</div>', unsafe_allow_html=True)
+        for key, label in NAV.items():
+            st.button(label, key=f"nav_{key}", on_click=go, args=(key,),
+                      type="primary" if st.session_state.page == key else "secondary")
+        st.markdown(
+            '<div class="side-foot">In an emergency, also contact the hospital or nearest blood bank directly. '
+            'This platform does not guarantee blood availability.</div>',
+            unsafe_allow_html=True,
+        )
+
+
+def main():
+    init_db()
+    inject_css()
+    if "page" not in st.session_state:
+        st.session_state.page = "home"
+    sidebar()
+    ROUTES.get(st.session_state.page, page_home)()
+
+
+main()
