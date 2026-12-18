@@ -6,8 +6,12 @@ Stack: Python, Streamlit, Groq API (tool calling), SQLite, Pandas
 Run locally:   streamlit run app.py
 Secrets (Streamlit Cloud -> App settings -> Secrets, or .streamlit/secrets.toml):
     GROQ_API_KEY   = "gsk_..."
-    ADMIN_SIGNUP_CODE = "choose-a-secret-invite-code"   # needed to create admin accounts
-    # optional: GROQ_MODEL = "llama-3.3-70b-versatile"
+    APP_URL        = "https://your-app-name.streamlit.app"   # used in the verification email link
+    SMTP_HOST      = "smtp.gmail.com"
+    SMTP_PORT      = "587"
+    SMTP_USER      = "yourname@gmail.com"
+    SMTP_PASSWORD  = "gmail-app-password"
+    # optional: SMTP_FROM, ADMIN_ALLOWED_EMAILS = "a@gmail.com,b@gmail.com", GROQ_MODEL
 """
 
 import hashlib
@@ -17,9 +21,11 @@ import json
 import os
 import re
 import secrets as pysecrets
+import smtplib
 import sqlite3
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
+from email.message import EmailMessage
 
 import pandas as pd
 import streamlit as st
@@ -49,7 +55,7 @@ st.set_page_config(
 # ----------------------------------------------------------------------------
 DB_PATH = os.getenv("BLOODCONNECT_DB", "bloodconnect.db")
 SEED_DEMO_DATA = True  # set False before real use; loads sample donors on empty DB
-DEFAULT_MODEL = "llama-3.3-70b-versatile"
+DEFAULT_MODEL = "openai/gpt-oss-20b"
 
 BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
 CITIES = [
@@ -219,7 +225,11 @@ def init_db():
                 username TEXT NOT NULL UNIQUE,
                 full_name TEXT NOT NULL,
                 pw_hash TEXT NOT NULL,
-                created_at TEXT
+                created_at TEXT,
+                email TEXT UNIQUE,
+                verified INTEGER NOT NULL DEFAULT 1,
+                verify_hash TEXT,
+                verify_expires TEXT
             );
             CREATE TABLE IF NOT EXISTS responses (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -231,6 +241,11 @@ def init_db():
             );
             """
         )
+        cols = {r[1] for r in c.execute("PRAGMA table_info(admins)")}
+        for col, ddl in (("email", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 1"),
+                         ("verify_hash", "TEXT"), ("verify_expires", "TEXT")):
+            if col not in cols:
+                c.execute(f"ALTER TABLE admins ADD COLUMN {col} {ddl}")
         count = c.execute("SELECT COUNT(*) FROM donors").fetchone()[0]
         if SEED_DEMO_DATA and count == 0:
             demo = [
@@ -606,9 +621,10 @@ def request_box_html(r, show_contact=False):
     loc = e(r["city"]) + (f', {e(r["area"])}' if r["area"] else "")
     extra = f"<br>📞 {e(r['contact'])}" if show_contact else ""
     notes = f"<br>📝 {e(r['notes'])}" if r.get("notes") else ""
+    flag_badge = '<span class="badge b-crit">⚠ Needs review</span>' if r.get("flagged") else ""
     return (
         f'<div class="reqbox"><div class="rt">{e(r["blood_group"])} needed · {e(r["request_id"])}</div>'
-        f'<div>{urgency_badge(r["urgency"])}{status_badge(r["status"])}</div>'
+        f'<div>{urgency_badge(r["urgency"])}{status_badge(r["status"])}{flag_badge}</div>'
         f'<div class="rm">🏥 {e(r["hospital"])} — {loc}<br>🩸 Units required: {r["units"]}'
         f'<br>👤 {e(r["patient_name"])}{extra}{notes}<br>🕒 {e(r["created_at"] or "")}</div></div>'
     )
@@ -621,6 +637,8 @@ def resolve_city(selected, other):
 
 
 def go(page):
+    if "verify" in st.query_params:
+        st.query_params.clear()
     st.session_state.page = page
 
 
@@ -833,7 +851,10 @@ def page_find():
 SYSTEM_PROMPT = """You are BloodConnect AI, the assistant of "BloodConnect AI – Pakistan", a blood donor matching platform.
 
 Rules:
-- Reply in the same language and script the user writes in (English, Urdu, or Roman Urdu).
+- Reply in the same language and script the user writes in (English, Urdu, or Roman Urdu). Roman Urdu hints: khoon = blood, chahiye = needed, donor/donors = blood donors, shehar = city.
+- Blood groups can be written as "B positive", "B pos", "b+", "bee positive", "O negative" etc. Convert them to A+, A-, B+, B-, AB+, AB-, O+, O-.
+- If the user gives a blood group AND a city in one message, call search_donors immediately. Do not ask extra questions first.
+- If a search returns zero donors, say so clearly and suggest: trying compatible groups (include_compatible, to be verified by a blood bank), a nearby city, creating a blood request, and contacting hospitals/blood banks. Do not repeat the same search.
 - Use the tools for every donor lookup, request creation and request tracking. Never invent donors, request IDs or statuses.
 - To search donors you need blood group and city. If either is missing, ask for it briefly.
 - To create a request you need: patient name, blood group, hospital, city, units, urgency (Normal/Urgent/Critical) and a contact number. Ask for missing items; never guess them.
@@ -898,6 +919,7 @@ def donor_table_rows(donors):
 
 
 def execute_tool(name, raw_args, ctx):
+    name = (name or "").split(".")[-1].strip()
     try:
         args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args or {})
     except json.JSONDecodeError:
@@ -999,16 +1021,21 @@ def run_agent(history, user_text):
 
     for _ in range(5):
         resp = None
-        for attempt in range(2):
+        for attempt in range(3):
+            kwargs = dict(model=model, messages=messages, tools=TOOLS, tool_choice="auto",
+                          temperature=0.2, max_tokens=2000)
+            if "gpt-oss" in model:
+                kwargs["extra_body"] = {"reasoning_effort": "low"}
             try:
-                resp = client.chat.completions.create(
-                    model=model, messages=messages, tools=TOOLS, tool_choice="auto",
-                    temperature=0.2, max_tokens=900,
-                )
+                resp = client.chat.completions.create(**kwargs)
                 break
             except Exception as exc:
-                if attempt == 1:
-                    return f"Sorry, the AI service had a problem ({type(exc).__name__}). Please try again.", ctx["tables"]
+                if type(exc).__name__ == "NotFoundError" and model != DEFAULT_MODEL:
+                    model = DEFAULT_MODEL  # configured model no longer exists: fall back
+                    continue
+                if attempt == 2:
+                    detail = str(exc).replace("\n", " ")[:220]
+                    return (f"Sorry, the AI service had a problem ({type(exc).__name__}): {detail}", ctx["tables"])
         msg = resp.choices[0].message
         if not msg.tool_calls:
             return (msg.content or "I could not generate a reply. Please rephrase.").strip(), ctx["tables"]
@@ -1230,34 +1257,200 @@ def page_portal():
 
 # ---------------------------- ADMIN -------------------------------------------
 ADMIN_USER_RE = re.compile(r"^[a-z0-9_]{3,30}$")
+EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
+VERIFY_HOURS = 24
+TS_FMT = "%Y-%m-%d %H:%M:%S"
 
 
-def get_admin(username):
-    return one("SELECT * FROM admins WHERE username=?", ((username or "").strip().lower(),))
-
-
-def create_admin(username, full_name, password):
+def mask_email(addr):
     try:
-        with db() as c:
-            c.execute("INSERT INTO admins(username,full_name,pw_hash,created_at) VALUES (?,?,?,?)",
-                      (username, full_name, hash_pin(password), now_str()))
+        local, dom = addr.split("@", 1)
+    except (ValueError, AttributeError):
+        return "•••"
+    return f"{local[:1]}•••@{dom}"
+
+
+def get_admin(identifier):
+    ident = (identifier or "").strip().lower()
+    return one("SELECT * FROM admins WHERE username=? OR email=?", (ident, ident))
+
+
+def allowed_admin_emails():
+    raw = str(get_secret("ADMIN_ALLOWED_EMAILS") or "")
+    return {x.strip().lower() for x in raw.split(",") if x.strip()}
+
+
+def app_base_url():
+    url = get_secret("APP_URL")
+    if url:
+        return str(url).rstrip("/")
+    try:
+        u = st.context.url
+        if u:
+            return str(u).split("?")[0].rstrip("/")
+    except Exception:
+        pass
+    return ""
+
+
+def smtp_ready():
+    return all(get_secret(k) for k in ("SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"))
+
+
+def send_verification_email(to_email, full_name, token):
+    """Returns None on success, or a readable error string."""
+    if not smtp_ready():
+        return "Email service is not configured. Add SMTP_HOST, SMTP_USER and SMTP_PASSWORD in Streamlit Secrets."
+    base = app_base_url()
+    if not base:
+        return "App link is not set. Add APP_URL (your app's https link) in Streamlit Secrets."
+    link = f"{base}/?verify={token}"
+    host, user, pw = get_secret("SMTP_HOST"), get_secret("SMTP_USER"), get_secret("SMTP_PASSWORD")
+    sender = get_secret("SMTP_FROM", user)
+    try:
+        port = int(get_secret("SMTP_PORT", 587))
+    except (TypeError, ValueError):
+        port = 587
+    msg = EmailMessage()
+    msg["Subject"] = "Verify your BloodConnect AI admin account"
+    msg["From"] = sender
+    msg["To"] = to_email
+    msg.set_content(
+        f"Hello {full_name},\n\nPlease verify your BloodConnect AI admin account by opening this link:\n{link}\n\n"
+        f"The link expires in {VERIFY_HOURS} hours. If you did not create this account, ignore this email.\n"
+    )
+    msg.add_alternative(
+        f'<div style="font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:auto;padding:24px;'
+        f'border:1px solid #E5E7EB;border-radius:16px;color:#1F2937">'
+        f'<div style="font-size:22px;font-weight:800;color:#B91C1C">🩸 BloodConnect AI</div>'
+        f'<p style="font-size:16px">Hello {e(full_name)},</p>'
+        f'<p style="font-size:15px">Please confirm your email address to activate your admin account.</p>'
+        f'<p style="text-align:center;margin:28px 0"><a href="{link}" style="background:#C62828;color:#FFFFFF;'
+        f'padding:14px 28px;border-radius:10px;text-decoration:none;font-weight:700;font-size:16px">'
+        f'Verify my email</a></p>'
+        f'<p style="font-size:13px;color:#6B7280">This link expires in {VERIFY_HOURS} hours. '
+        f'If you did not create this account, you can ignore this email.</p></div>',
+        subtype="html",
+    )
+    try:
+        server = smtplib.SMTP_SSL(host, port, timeout=20) if port == 465 else smtplib.SMTP(host, port, timeout=20)
+        with server:
+            if port != 465:
+                server.starttls()
+            server.login(user, pw)
+            server.send_message(msg)
         return None
-    except sqlite3.IntegrityError:
-        return "This username is already taken."
+    except Exception as exc:
+        return f"Could not send the verification email ({type(exc).__name__}). Check the SMTP settings in Secrets."
 
 
-def signup_code():
-    """Invite code needed to create an admin account (keeps strangers from becoming admins)."""
-    return str(get_secret("ADMIN_SIGNUP_CODE") or get_secret("ADMIN_PASSWORD") or "admin123")
+def _new_token():
+    token = pysecrets.token_urlsafe(32)
+    expires = (now_dt() + timedelta(hours=VERIFY_HOURS)).strftime(TS_FMT)
+    return token, hashlib.sha256(token.encode()).hexdigest(), expires
+
+
+def start_admin_verification(email, full_name, username, password):
+    """Create a pending admin account and email a verification link. Returns an error string or None."""
+    with db() as c:
+        taken = c.execute("SELECT 1 FROM admins WHERE verified=1 AND (username=? OR email=?)",
+                          (username, email)).fetchone()
+        if taken:
+            return "This username or email is already registered. Try logging in instead."
+        c.execute("DELETE FROM admins WHERE verified=0 AND (username=? OR email=?)", (username, email))
+        token, token_hash, expires = _new_token()
+        c.execute("INSERT INTO admins(username,full_name,pw_hash,created_at,email,verified,verify_hash,verify_expires) "
+                  "VALUES (?,?,?,?,?,?,?,?)",
+                  (username, full_name, hash_pin(password), now_str(), email, 0, token_hash, expires))
+    err = send_verification_email(email, full_name, token)
+    if err:
+        with db() as c:
+            c.execute("DELETE FROM admins WHERE username=? AND verified=0", (username,))
+    return err
+
+
+def resend_verification(username):
+    adm = get_admin(username)
+    if not adm or adm["verified"] or not adm.get("email"):
+        return "No pending account found."
+    token, token_hash, expires = _new_token()
+    with db() as c:
+        c.execute("UPDATE admins SET verify_hash=?, verify_expires=? WHERE id=?", (token_hash, expires, adm["id"]))
+    return send_verification_email(adm["email"], adm["full_name"], token)
+
+
+def verify_admin_token(token):
+    """Returns (result, admin) where result is ok | already | expired | invalid."""
+    th = hashlib.sha256((token or "").encode()).hexdigest()
+    adm = one("SELECT * FROM admins WHERE verify_hash=?", (th,))
+    if not adm:
+        return "invalid", None
+    if adm["verified"]:
+        return "already", adm
+    if (adm["verify_expires"] or "") < now_dt().strftime(TS_FMT):
+        return "expired", adm
+    with db() as c:
+        c.execute("UPDATE admins SET verified=1 WHERE id=?", (adm["id"],))
+    return "ok", adm
+
+
+def leave_verify_page():
+    st.query_params.clear()
+    st.session_state.page = "admin"
+
+
+def page_verify(token):
+    page_header("✉️", "Email Verification", "Confirming your BloodConnect AI admin account.")
+    result, adm = verify_admin_token(token)
+    if result in ("ok", "already"):
+        st.markdown(
+            f'<div class="rid-card"><div class="r1">Hello {e(adm["full_name"])}</div>'
+            f'<div class="r2">Verification completed ✅</div>'
+            f'<div class="r3">Your email is verified. Open the Admin Portal and log in with your username and password.</div></div>',
+            unsafe_allow_html=True)
+        st.button("Go to Admin Portal login", type="primary", on_click=leave_verify_page)
+    elif result == "expired":
+        st.error("This verification link has expired. Go to the Admin Portal, try to log in, and choose "
+                 "**Resend verification email**.")
+        st.button("Go to Admin Portal", on_click=leave_verify_page)
+    else:
+        st.error("This verification link is not valid. Please request a new one from the Admin Portal.")
+        st.button("Go to Admin Portal", on_click=leave_verify_page)
+
+
+@st.fragment(run_every=4)
+def verification_status():
+    """Waits (auto-refreshing) until the emailed link has been clicked."""
+    uname = st.session_state.get("pending_admin")
+    adm = get_admin(uname) if uname else None
+    if adm and adm["verified"]:
+        st.session_state.pending_verified = True
+        st.rerun()
+    if not adm:
+        st.session_state.pop("pending_admin", None)
+        st.rerun()
+    st.markdown(
+        f'<div class="rid-card"><div class="r1">Verification email sent</div>'
+        f'<div class="r2" style="font-size:1.3rem">{e(mask_email(adm["email"]))}</div>'
+        f'<div class="r3">Open the email and click <b>Verify my email</b>. This page updates automatically.</div></div>',
+        unsafe_allow_html=True)
+    c1, c2, _ = st.columns([1.4, 1.4, 2])
+    if c1.button("Resend email", key="resend_signup"):
+        err = resend_verification(uname)
+        st.error(err) if err else st.success("Verification email sent again.")
+    if c2.button("Use another email", key="cancel_signup"):
+        with db() as c:
+            c.execute("DELETE FROM admins WHERE username=? AND verified=0", (uname,))
+        st.session_state.pop("pending_admin", None)
+        st.rerun()
 
 
 def admin_auth_view():
-    default_code = not (get_secret("ADMIN_SIGNUP_CODE") or get_secret("ADMIN_PASSWORD"))
     tab_in, tab_up = st.tabs(["Log in", "Create admin account"])
 
     with tab_in:
         with st.form("admin_login"):
-            user = st.text_input("Username", placeholder="your admin username")
+            user = st.text_input("Username or email", placeholder="your admin username")
             pw = st.text_input("Password", type="password")
             ok = st.form_submit_button("Log in", type="primary")
         if ok:
@@ -1266,52 +1459,87 @@ def admin_auth_view():
             else:
                 adm = get_admin(user)
                 if adm and verify_pin(pw, adm["pw_hash"]):
-                    st.session_state.admin_user = adm["username"]
-                    st.session_state.admin_fail = 0
-                    st.rerun()
+                    if adm["verified"]:
+                        st.session_state.admin_user = adm["username"]
+                        st.session_state.admin_fail = 0
+                        st.session_state.pop("unverified_user", None)
+                        st.rerun()
+                    else:
+                        st.session_state.unverified_user = adm["username"]
                 else:
                     st.session_state.admin_fail = st.session_state.get("admin_fail", 0) + 1
                     st.error("Incorrect username or password.")
+        if st.session_state.get("unverified_user"):
+            st.warning("Your email is not verified yet. Open the verification email we sent and click the button.")
+            if st.button("Resend verification email", key="resend_login"):
+                err = resend_verification(st.session_state.unverified_user)
+                st.error(err) if err else st.success("Verification email sent. Check your inbox (and spam folder).")
         st.caption("No account yet? Open the **Create admin account** tab.")
 
     with tab_up:
-        with st.form("admin_signup"):
-            fname = st.text_input("Full name", placeholder="e.g. Jabir Ali")
-            uname = st.text_input("Username", placeholder="letters, numbers, underscore (3-30)")
-            pw1 = st.text_input("Password (min 8 characters)", type="password")
-            pw2 = st.text_input("Confirm password", type="password")
-            code = st.text_input("Admin invite code", type="password",
-                                 help="Set in Secrets as ADMIN_SIGNUP_CODE (or ADMIN_PASSWORD).")
-            create = st.form_submit_button("Create account", type="primary")
-        if default_code:
-            st.warning("No ADMIN_SIGNUP_CODE or ADMIN_PASSWORD secret is set, so the temporary invite code is "
-                       "`admin123`. Set a secret before deploying.")
-        if create:
-            errors = []
-            u = (uname or "").strip().lower()
-            if len((fname or "").strip()) < 3:
-                errors.append("Enter your full name.")
-            if not ADMIN_USER_RE.match(u):
-                errors.append("Username must be 3-30 characters: lowercase letters, numbers or underscore.")
-            if len(pw1 or "") < 8:
-                errors.append("Password must be at least 8 characters.")
-            elif pw1 != pw2:
-                errors.append("Passwords do not match.")
-            if not hmac.compare_digest((code or "").encode(), signup_code().encode()):
-                errors.append("Invalid admin invite code.")
-            if errors:
-                for msg in errors:
-                    st.error(msg)
-            else:
-                err = create_admin(u, fname.strip(), pw1)
-                if err:
-                    st.error(err)
+        if st.session_state.get("pending_verified"):
+            st.success("✅ Verification completed. Open the **Log in** tab and sign in with your username and password.")
+        elif st.session_state.get("pending_admin"):
+            verification_status()
+        else:
+            with st.form("admin_signup"):
+                fname = st.text_input("Full name", placeholder="e.g. Jabir Ali")
+                email = st.text_input("Email address", placeholder="name@example.com",
+                                      help="We send a verification link to this address.")
+                uname = st.text_input("Username", placeholder="letters, numbers, underscore (3-30)")
+                pw1 = st.text_input("Password (min 8 characters)", type="password")
+                pw2 = st.text_input("Confirm password", type="password")
+                create = st.form_submit_button("Create account", type="primary")
+            if allowed_admin_emails():
+                st.caption("Admin accounts are limited to approved email addresses.")
+            if create:
+                errors = []
+                u, em = (uname or "").strip().lower(), (email or "").strip().lower()
+                if len((fname or "").strip()) < 3:
+                    errors.append("Enter your full name.")
+                if not EMAIL_RE.match(em):
+                    errors.append("Enter a valid email address.")
+                elif allowed_admin_emails() and em not in allowed_admin_emails():
+                    errors.append("This email address is not approved for admin access.")
+                if not ADMIN_USER_RE.match(u):
+                    errors.append("Username must be 3-30 characters: lowercase letters, numbers or underscore.")
+                if len(pw1 or "") < 8:
+                    errors.append("Password must be at least 8 characters.")
+                elif pw1 != pw2:
+                    errors.append("Passwords do not match.")
+                if errors:
+                    for msg in errors:
+                        st.error(msg)
                 else:
-                    st.success("Admin account created. Switch to the **Log in** tab and sign in.")
+                    with st.spinner("Sending verification email..."):
+                        err = start_admin_verification(em, fname.strip(), u, pw1)
+                    if err:
+                        st.error(err)
+                    else:
+                        st.session_state.pending_admin = u
+                        st.rerun()
+
+
+def admin_donor_cards_html(donors, show_phone):
+    cards = []
+    for d in donors:
+        phone = e(d["phone"]) if show_phone else e(mask_phone(d["phone"]))
+        avail = ('<span class="badge b-ok">Available</span>' if d["available"]
+                 else '<span class="badge b-gray">Not available</span>')
+        share = ('<span class="badge b-info">Contact shareable</span>' if d["consent_contact"]
+                 else '<span class="badge b-gray">Contact private</span>')
+        loc = e(d["city"]) + (f', {e(d["area"])}' if d["area"] else "")
+        cards.append(
+            f'<div class="dcard"><div class="bgbadge">{e(d["blood_group"])}</div><div>'
+            f'<div class="nm">{e(d["full_name"])}</div>'
+            f'<div class="meta">📍 {loc}<br>🗓️ Last donation: {e(d["last_donation"] or "Not provided")}'
+            f'<br>📞 {phone}<br>🕒 Registered: {e(d["created_at"] or "")}</div>'
+            f'<div>{avail}{share}</div></div></div>')
+    return '<div class="grid">' + "".join(cards) + "</div>"
 
 
 def page_admin():
-    page_header("🛡️", "Admin Panel", "Manage donors and blood requests. Access is password protected.")
+    page_header("🛡️", "Admin Portal", "Review donors, blood requests and platform activity.")
     if not st.session_state.get("admin_user"):
         admin_auth_view()
         return
@@ -1319,10 +1547,11 @@ def page_admin():
     if not me:
         st.session_state.pop("admin_user", None)
         st.rerun()
-    h1, h2 = st.columns([4, 1])
+    h1, h2, h3 = st.columns([4, 1.6, 1])
     h1.markdown(f'<div class="reqbox"><div class="rt">Signed in as {e(me["full_name"])}</div>'
-                f'<div class="rm">Username: {e(me["username"])}</div></div>', unsafe_allow_html=True)
-    if h2.button("Log out", key="admin_logout"):
+                f'<div class="rm">@{e(me["username"])}</div></div>', unsafe_allow_html=True)
+    show_phone = h2.toggle("Show full phone numbers", value=False, key="adm_show_phone")
+    if h3.button("Log out", key="admin_logout"):
         st.session_state.pop("admin_user", None)
         st.rerun()
 
@@ -1334,22 +1563,44 @@ def page_admin():
         col.markdown(f'<div class="mcard"><div class="ic">{icon}</div><div><div class="val">{val}</div>'
                      f'<div class="lbl">{label}</div></div></div>', unsafe_allow_html=True)
     st.write("")
-    t1, t2, t3, t4 = st.tabs(["Requests", "Donors", "Statistics", "Admin accounts"])
+    t1, t2, t3, t4 = st.tabs(["Blood requests", "Donors", "Statistics", "Admin team"])
 
+    # ---------------- requests ----------------
     with t1:
+        f1, f2, f3 = st.columns([1.2, 1.2, 2])
+        f_status = f1.selectbox("Status", ["All"] + STATUSES, key="f_req_status")
+        f_bg = f2.selectbox("Blood group", ["All"] + BLOOD_GROUPS, key="f_req_bg")
+        f_q = f3.text_input("Search", placeholder="Request ID, name, hospital or city", key="f_req_q")
         reqs = rows("SELECT * FROM requests ORDER BY flagged DESC, created_at DESC")
+        if f_status != "All":
+            reqs = [r for r in reqs if r["status"] == f_status]
+        if f_bg != "All":
+            reqs = [r for r in reqs if r["blood_group"] == f_bg]
+        if f_q.strip():
+            q = f_q.strip().lower()
+            reqs = [r for r in reqs if q in " ".join(str(r[k]) for k in
+                    ("request_id", "patient_name", "hospital", "city", "area")).lower()]
+        st.caption(f"{len(reqs)} request(s)")
+        limit = st.session_state.get("adm_req_n", 20)
+        if not reqs:
+            st.info("No blood requests match these filters.")
+        for r in reqs[:limit]:
+            r2 = dict(r)
+            if not show_phone:
+                r2["contact"] = mask_phone(r["contact"])
+            st.markdown(request_box_html(r2, show_contact=True), unsafe_allow_html=True)
+        if len(reqs) > limit:
+            st.button("Show more requests", key="more_req",
+                      on_click=lambda: st.session_state.update(adm_req_n=limit + 20))
         if reqs:
-            df = pd.DataFrame(reqs)
-            df["flagged"] = df["flagged"].map({1: "⚠ Review", 0: ""})
-            st.dataframe(df, hide_index=True)
-            st.download_button("Download requests (CSV)", df.to_csv(index=False).encode("utf-8"),
-                               "requests.csv", "text/csv")
+            labels = {r["request_id"]: f'{r["request_id"]} · {r["blood_group"]} · {r["hospital"]}' for r in reqs}
             with st.form("admin_req_form"):
                 st.markdown("**Update a request**")
                 c1, c2, c3 = st.columns(3)
-                rid = c1.selectbox("Request ID", [r["request_id"] for r in reqs])
-                status = c2.selectbox("Status", STATUSES)
-                flag = c3.selectbox("Review flag", ["Keep as is", "Flag as suspicious", "Clear flag"])
+                rid = c1.selectbox("Request", list(labels.keys()), format_func=lambda k: labels[k])
+                status = c2.selectbox("New status", STATUSES)
+                flag = c3.selectbox("Review flag", ["Keep as is", "Flag for review", "Clear flag"])
+                confirm_del = st.checkbox("I want to delete this request permanently")
                 a1, a2 = st.columns(2)
                 save = a1.form_submit_button("Save changes", type="primary")
                 delete = a2.form_submit_button("Delete request")
@@ -1360,38 +1611,63 @@ def page_admin():
                         c.execute("UPDATE requests SET flagged=? WHERE request_id=?", (1 if flag.startswith("Flag") else 0, rid))
                 st.rerun()
             if delete:
-                with db() as c:
-                    c.execute("DELETE FROM responses WHERE request_id=?", (rid,))
-                    c.execute("DELETE FROM requests WHERE request_id=?", (rid,))
-                st.rerun()
-        else:
-            st.info("No requests yet.")
+                if confirm_del:
+                    with db() as c:
+                        c.execute("DELETE FROM responses WHERE request_id=?", (rid,))
+                        c.execute("DELETE FROM requests WHERE request_id=?", (rid,))
+                    st.rerun()
+                else:
+                    st.warning("Tick the confirmation box to delete.")
 
+    # ---------------- donors ----------------
     with t2:
-        donors = rows("SELECT id,full_name,blood_group,city,area,phone,last_donation,available,consent_contact,created_at "
-                      "FROM donors ORDER BY created_at DESC")
+        all_donors = rows("SELECT * FROM donors ORDER BY created_at DESC")
+        cities = sorted({d["city"] for d in all_donors})
+        f1, f2, f3, f4 = st.columns([1.1, 1.3, 1.2, 1.6])
+        d_bg = f1.selectbox("Blood group", ["All"] + BLOOD_GROUPS, key="f_don_bg")
+        d_city = f2.selectbox("City", ["All"] + cities, key="f_don_city")
+        d_av = f3.selectbox("Availability", ["All", "Available", "Not available"], key="f_don_av")
+        d_q = f4.text_input("Search name", key="f_don_q", placeholder="Donor name")
+        donors = all_donors
+        if d_bg != "All":
+            donors = [d for d in donors if d["blood_group"] == d_bg]
+        if d_city != "All":
+            donors = [d for d in donors if d["city"] == d_city]
+        if d_av != "All":
+            donors = [d for d in donors if bool(d["available"]) == (d_av == "Available")]
+        if d_q.strip():
+            donors = [d for d in donors if d_q.strip().lower() in d["full_name"].lower()]
+        st.caption(f"{len(donors)} donor(s)")
+        dlimit = st.session_state.get("adm_don_n", 24)
         if donors:
-            df = pd.DataFrame(donors)
-            st.dataframe(df, hide_index=True)
-            st.download_button("Download donors (CSV)", df.to_csv(index=False).encode("utf-8"), "donors.csv", "text/csv")
+            st.markdown(admin_donor_cards_html(donors[:dlimit], show_phone), unsafe_allow_html=True)
+        else:
+            st.info("No donors match these filters.")
+        if len(donors) > dlimit:
+            st.button("Show more donors", key="more_don",
+                      on_click=lambda: st.session_state.update(adm_don_n=dlimit + 24))
+        if donors:
+            dl = {d["id"]: f'{d["full_name"]} · {d["blood_group"]} · {d["city"]}' for d in donors}
             with st.form("admin_donor_form"):
                 st.markdown("**Manage a donor**")
                 c1, c2 = st.columns(2)
-                did = c1.selectbox("Donor", [f'{d["id"]} – {d["full_name"]} ({d["blood_group"]})' for d in donors])
+                did = c1.selectbox("Donor", list(dl.keys()), format_func=lambda k: dl[k])
                 act = c2.selectbox("Action", ["Mark available", "Mark unavailable", "Delete donor"])
+                sure = st.checkbox("I confirm this action")
                 go_btn = st.form_submit_button("Apply", type="primary")
             if go_btn:
-                did_int = int(did.split(" – ")[0])
-                with db() as c:
-                    if act == "Delete donor":
-                        c.execute("DELETE FROM responses WHERE donor_id=?", (did_int,))
-                        c.execute("DELETE FROM donors WHERE id=?", (did_int,))
-                    else:
-                        c.execute("UPDATE donors SET available=? WHERE id=?", (1 if act == "Mark available" else 0, did_int))
-                st.rerun()
-        else:
-            st.info("No donors registered yet.")
+                if not sure:
+                    st.warning("Tick the confirmation box first.")
+                else:
+                    with db() as c:
+                        if act == "Delete donor":
+                            c.execute("DELETE FROM responses WHERE donor_id=?", (did,))
+                            c.execute("DELETE FROM donors WHERE id=?", (did,))
+                        else:
+                            c.execute("UPDATE donors SET available=? WHERE id=?", (1 if act == "Mark available" else 0, did))
+                    st.rerun()
 
+    # ---------------- statistics ----------------
     with t3:
         c1, c2 = st.columns(2)
         with c1:
@@ -1403,12 +1679,19 @@ def page_admin():
             st.bar_chart(pd.DataFrame({"Requests": list(s["by_status"].values())}, index=list(s["by_status"].keys())),
                          color="#1E40AF", height=260)
 
-
+    # ---------------- admin team ----------------
     with t4:
-        admins = rows("SELECT id, username, full_name, created_at FROM admins ORDER BY id")
-        st.dataframe(pd.DataFrame(admins).rename(columns={"id": "ID", "username": "Username",
-                                                          "full_name": "Full name", "created_at": "Created"}),
-                     hide_index=True)
+        admins = rows("SELECT * FROM admins ORDER BY id")
+        cards = []
+        for a in admins:
+            badge = ('<span class="badge b-ok">Verified</span>' if a["verified"]
+                     else '<span class="badge b-warn">Awaiting verification</span>')
+            you = '<span class="badge b-info">You</span>' if a["id"] == me["id"] else ""
+            cards.append(f'<div class="dcard"><div class="bgbadge">👤</div><div><div class="nm">{e(a["full_name"])}</div>'
+                         f'<div class="meta">@{e(a["username"])}<br>✉️ {e(mask_email(a["email"])) if a.get("email") else "No email"}'
+                         f'</div><div>{badge}{you}</div></div></div>')
+        st.markdown('<div class="grid">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+        st.write("")
         c1, c2 = st.columns(2)
         with c1:
             with st.form("admin_pw_form"):
@@ -1427,20 +1710,19 @@ def page_admin():
                         c.execute("UPDATE admins SET pw_hash=? WHERE id=?", (hash_pin(n1), me["id"]))
                     st.success("Password changed.")
         with c2:
-            others = [a for a in admins if a["id"] != me["id"]]
+            others = {a["id"]: f'{a["full_name"]} (@{a["username"]})' for a in admins if a["id"] != me["id"]}
             with st.form("admin_del_form"):
                 st.markdown("**Remove another admin**")
                 if others:
-                    target = st.selectbox("Admin", [f'{a["id"]} – {a["username"]}' for a in others])
+                    target = st.selectbox("Admin", list(others.keys()), format_func=lambda k: others[k])
                 else:
                     target = None
                     st.caption("No other admin accounts.")
                 rm = st.form_submit_button("Remove admin", disabled=not others)
             if rm and target:
                 with db() as c:
-                    c.execute("DELETE FROM admins WHERE id=?", (int(target.split(" – ")[0]),))
+                    c.execute("DELETE FROM admins WHERE id=?", (target,))
                 st.rerun()
-
 
 
 # ----------------------------------------------------------------------------
@@ -1452,7 +1734,7 @@ NAV = {
     "ai": "🤖  AI Assistant",
     "track": "📍  Track Request",
     "portal": "👤  Donor Portal",
-    "admin": "🛡️  Admin Panel",
+    "admin": "🛡️  Admin Portal",
 }
 ROUTES = {
     "home": page_home, "request": page_request, "donate": page_donate, "find": page_find,
@@ -1489,6 +1771,10 @@ def main():
     if "page" not in st.session_state:
         st.session_state.page = "home"
     sidebar()
+    token = st.query_params.get("verify")
+    if token:
+        page_verify(token)
+        return
     ROUTES.get(st.session_state.page, page_home)()
 
 
