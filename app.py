@@ -287,7 +287,6 @@ def init_db():
             )
             """
         )
-        # Ensure columns exist on older tables
         for col, ddl in (
             ("email", "TEXT"),
             ("verified", "INTEGER NOT NULL DEFAULT 1"),
@@ -436,12 +435,10 @@ html, body, .stApp{background:var(--bg) !important; font-family:"Segoe UI",syste
 #MainMenu, footer{visibility:hidden;}
 [data-testid="stHeader"]{background:rgba(244,246,250,.94) !important; backdrop-filter:blur(8px);
   border-bottom:1px solid #E5E7EB; min-height:3.4rem;}
-/* right-side toolbar (Deploy, ⋮ menu): dark and visible */
 [data-testid="stToolbar"] button, [data-testid="stMainMenu"] button, [data-testid="stAppDeployButton"] button{
   color:#1F2937 !important; -webkit-text-fill-color:#1F2937 !important; border-radius:10px !important;}
 [data-testid="stToolbar"] button svg, [data-testid="stMainMenu"] button svg{fill:#1F2937 !important; color:#1F2937 !important;}
 [data-testid="stToolbar"] button:hover{background:#FDECEC !important;}
-/* "open menu" button shown when the sidebar is closed */
 [data-testid="stToolbar"] [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"] button,
 [data-testid="collapsedControl"] button, button[data-testid="stExpandSidebarButton"]{
   background:linear-gradient(135deg,#D32F2F,#8E1B1B) !important; border:none !important; border-radius:12px !important;
@@ -454,18 +451,15 @@ html, body, .stApp{background:var(--bg) !important; font-family:"Segoe UI",syste
 [data-testid="collapsedControl"] button::after{
   content:"Menu"; color:#FFFFFF; font-weight:800; font-size:.98rem; letter-spacing:.02em;}
 [data-testid="stExpandSidebarButton"]:hover, [data-testid="stSidebarCollapsedControl"] button:hover{filter:brightness(1.1);}
-/* close-menu button inside the red sidebar */
 [data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"]{
   background:rgba(255,255,255,.16) !important; border-radius:10px !important;}
 [data-testid="stSidebarCollapseButton"] *{color:#FFFFFF !important; fill:#FFFFFF !important;}
 .block-container, [data-testid="stMainBlockContainer"]{padding-top:5.5rem !important; padding-bottom:3rem; max-width:1200px;}
 
-/* ---------- readable text in main area ---------- */
 [data-testid="stMain"] :is(h1,h2,h3,h4,h5,h6,p,li,label,legend){color:var(--ink);}
 [data-testid="stMain"] [data-testid="stCaptionContainer"] *{color:var(--muted) !important;}
 [data-testid="stMain"] h3{font-weight:800; letter-spacing:-.01em;}
 
-/* ---------- inputs: dark fields, WHITE text ---------- */
 div[data-baseweb="input"], div[data-baseweb="base-input"], div[data-baseweb="textarea"],
 div[data-baseweb="select"] > div, div[data-baseweb="datepicker"]{
   background:#1F2937 !important; border-radius:10px !important;}
@@ -496,7 +490,6 @@ div[data-baseweb="calendar"] *{color:#FFFFFF !important;}
 [data-testid="stChatInput"] button svg{fill:#FFFFFF !important; color:#FFFFFF !important;}
 [data-testid="stBottom"], [data-testid="stBottom"] > div{background:#F4F6FA !important;}
 
-/* ---------- buttons (main) ---------- */
 [data-testid="stMain"] button[data-testid="stBaseButton-secondary"],
 [data-testid="stMain"] button[data-testid="stBaseButton-secondaryFormSubmit"]{
   background:#FFFFFF; border:1px solid #CBD5E1; border-radius:10px; font-weight:600;}
@@ -507,7 +500,6 @@ div[data-baseweb="calendar"] *{color:#FFFFFF !important;}
 [data-testid="stMain"] button[data-testid^="stBaseButton-primary"] p{color:#FFFFFF !important;}
 [data-testid="stMain"] button[data-testid^="stBaseButton-primary"]:hover{filter:brightness(1.06);}
 
-/* ---------- forms, tabs, expanders, alerts ---------- */
 [data-testid="stForm"]{background:var(--card); border:1px solid var(--line); border-radius:18px; padding:1.4rem 1.4rem .6rem;
   box-shadow:0 8px 24px rgba(17,24,39,.05);}
 button[data-baseweb="tab"] p{font-weight:600;}
@@ -517,7 +509,6 @@ button[data-baseweb="tab"] p{font-weight:600;}
 [data-testid="stChatMessage"]{background:var(--card); border:1px solid var(--line); border-radius:16px; padding:.8rem 1rem;}
 [data-testid="stChatInput"]{background:#FFFFFF; border-radius:14px;}
 
-/* ---------- success / error / warning / info messages: solid colour, WHITE text ---------- */
 [data-testid="stAlert"], [data-testid="stAlert"] [data-testid="stAlertContainer"]{
   background:#1F2937 !important; border:none !important; border-radius:12px !important;}
 [data-testid="stAlert"]:has([data-testid*="Success" i]), [data-testid="stAlert"]:has([data-testid*="Success" i]) [data-testid="stAlertContainer"]{background:#15803D !important;}
@@ -529,7 +520,6 @@ button[data-baseweb="tab"] p{font-weight:600;}
 [data-testid="stAlert"] a{text-decoration:underline;}
 [data-testid="stAlert"] code{background:rgba(255,255,255,.2) !important; padding:1px 6px; border-radius:6px;}
 
-/* ---------- AI chat answers: always dark text ---------- */
 [data-testid="stChatMessage"], [data-testid="stChatMessageContent"],
 [data-testid="stChatMessage"] :is(p, li, span, div, strong, em, b, i, h1, h2, h3, h4, h5, h6, td, th, label){
   color:#111827 !important; -webkit-text-fill-color:#111827 !important;}
@@ -538,7 +528,6 @@ button[data-baseweb="tab"] p{font-weight:600;}
 [data-testid="stChatMessage"] pre{background:#F3F4F6 !important;}
 [data-testid="stChatMessage"] pre *{color:#111827 !important;}
 
-/* ---------- hero ---------- */
 .hero{background:linear-gradient(120deg,#7F1D1D 0%,#B91C1C 55%,#DC2626 100%); border-radius:22px; padding:34px 38px;
   margin-bottom:22px; box-shadow:0 14px 34px rgba(153,27,27,.28); position:relative; overflow:hidden;}
 .hero:after{content:"🩸"; position:absolute; right:30px; top:10px; font-size:140px; opacity:.13;}
@@ -554,7 +543,6 @@ button[data-baseweb="tab"] p{font-weight:600;}
 .page-head .ph-t{font-size:1.65rem; font-weight:800; color:#111827 !important; letter-spacing:-.015em; line-height:1.2;}
 .page-head .ph-s{font-size:.98rem; color:#4B5563 !important; margin-top:2px;}
 
-/* ---------- cards ---------- */
 .mcard{background:var(--card); border:1px solid var(--line); border-radius:18px; padding:18px 20px;
   box-shadow:0 6px 18px rgba(17,24,39,.05); display:flex; align-items:center; gap:14px;}
 .mcard .ic{width:50px; height:50px; border-radius:14px; background:var(--soft); display:flex; align-items:center;
@@ -608,7 +596,6 @@ button[data-baseweb="tab"] p{font-weight:600;}
 .timeline .tl{font-size:.85rem; margin-top:8px; color:#4B5563 !important; font-weight:600;}
 .timeline .tstep.done .tl{color:#111827 !important;}
 
-/* ---------- sidebar ---------- */
 [data-testid="stSidebar"]{background:linear-gradient(185deg,#6B1414 0%,#9B1C1C 48%,#7F1D1D 100%);}
 [data-testid="stSidebar"] > div{padding-top:.5rem;}
 [data-testid="stSidebar"] :is(p,span,div,label,h1,h2,h3){color:#FFFFFF;}
@@ -632,7 +619,6 @@ button[data-baseweb="tab"] p{font-weight:600;}
   padding:.6rem 1rem; min-height:46px; box-shadow:0 6px 16px rgba(0,0,0,.22) !important;}
 [data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] p{color:#991B1B !important; font-weight:800; font-size:.98rem;}
 
-/* two quick-action buttons */
 [data-testid="stSidebar"] .st-key-cta_request button{
   background:#FFFFFF !important; border:none !important; min-height:54px; justify-content:center;
   box-shadow:0 8px 20px rgba(0,0,0,.28) !important;}
@@ -1508,4 +1494,408 @@ def resend_verification(username):
     return send_verification_email(adm["email"], adm["full_name"], token)
 
 
-def verify_admin_token(token
+def verify_admin_token(token):
+    """Returns (result, admin) where result is ok | already | expired | invalid."""
+    th = hashlib.sha256((token or "").encode()).hexdigest()
+    adm = one("SELECT * FROM admins WHERE verify_hash=?", (th,))
+    if not adm:
+        return "invalid", None
+    if adm["verified"]:
+        return "already", adm
+    if (adm["verify_expires"] or "") < now_dt().strftime(TS_FMT):
+        return "expired", adm
+    with db() as c:
+        c.execute("UPDATE admins SET verified=1 WHERE id=%s", (adm["id"],))
+    return "ok", adm
+
+
+def leave_verify_page():
+    st.query_params.clear()
+    st.session_state.page = "admin"
+
+
+def page_verify(token):
+    page_header("✉️", "Email Verification", "Confirming your BloodConnect AI admin account.")
+    result, adm = verify_admin_token(token)
+    if result in ("ok", "already"):
+        st.markdown(
+            f'<div class="rid-card"><div class="r1">Hello {e(adm["full_name"])}</div>'
+            f'<div class="r2">Verification completed ✅</div>'
+            f'<div class="r3">Your email is verified. Open the Admin Portal and log in with your username and password.</div></div>',
+            unsafe_allow_html=True)
+        st.button("Go to Admin Portal login", type="primary", on_click=leave_verify_page)
+    elif result == "expired":
+        st.error("This verification link has expired. Go to the Admin Portal, try to log in, and choose "
+                 "**Resend verification email**.")
+        st.button("Go to Admin Portal", on_click=leave_verify_page)
+    else:
+        st.error("This verification link is not valid. Please request a new one from the Admin Portal.")
+        st.button("Go to Admin Portal", on_click=leave_verify_page)
+
+
+@st.fragment(run_every=4)
+def verification_status():
+    """Waits (auto-refreshing) until the emailed link has been clicked."""
+    uname = st.session_state.get("pending_admin")
+    adm = get_admin(uname) if uname else None
+    if adm and adm["verified"]:
+        st.session_state.pending_verified = True
+        st.rerun()
+    if not adm:
+        st.session_state.pop("pending_admin", None)
+        st.rerun()
+    st.markdown(
+        f'<div class="rid-card"><div class="r1">Verification email sent</div>'
+        f'<div class="r2" style="font-size:1.3rem">{e(mask_email(adm["email"]))}</div>'
+        f'<div class="r3">Open the email and click <b>Verify my email</b>. This page updates automatically.</div></div>',
+        unsafe_allow_html=True)
+    c1, c2, _ = st.columns([1.4, 1.4, 2])
+    if c1.button("Resend email", key="resend_signup"):
+        err = resend_verification(uname)
+        st.error(err) if err else st.success("Verification email sent again.")
+    if c2.button("Use another email", key="cancel_signup"):
+        with db() as c:
+            c.execute("DELETE FROM admins WHERE username=%s AND verified=0", (uname,))
+        st.session_state.pop("pending_admin", None)
+        st.rerun()
+
+
+def admin_auth_view():
+    tab_in, tab_up = st.tabs(["Log in", "Create admin account"])
+
+    with tab_in:
+        with st.form("admin_login"):
+            user = st.text_input("Username or email", placeholder="your admin username")
+            pw = st.text_input("Password", type="password")
+            ok = st.form_submit_button("Log in", type="primary")
+        if ok:
+            if st.session_state.get("admin_fail", 0) >= 5:
+                st.error("Too many failed attempts. Reload the page to try again.")
+            else:
+                adm = get_admin(user)
+                if adm and verify_pin(pw, adm["pw_hash"]):
+                    if adm["verified"]:
+                        st.session_state.admin_user = adm["username"]
+                        st.session_state.admin_fail = 0
+                        st.session_state.pop("unverified_user", None)
+                        st.rerun()
+                    else:
+                        st.session_state.unverified_user = adm["username"]
+                else:
+                    st.session_state.admin_fail = st.session_state.get("admin_fail", 0) + 1
+                    st.error("Incorrect username or password.")
+        if st.session_state.get("unverified_user"):
+            st.warning("Your email is not verified yet. Open the verification email we sent and click the button.")
+            if st.button("Resend verification email", key="resend_login"):
+                err = resend_verification(st.session_state.unverified_user)
+                st.error(err) if err else st.success("Verification email sent. Check your inbox (and spam folder).")
+        st.caption("No account yet? Open the **Create admin account** tab.")
+
+    with tab_up:
+        if st.session_state.get("pending_verified"):
+            st.success("✅ Verification completed. Open the **Log in** tab and sign in with your username and password.")
+        elif st.session_state.get("pending_admin"):
+            verification_status()
+        else:
+            with st.form("admin_signup"):
+                fname = st.text_input("Full name", placeholder="e.g. Jabir Ali")
+                email = st.text_input("Email address", placeholder="name@example.com",
+                                      help="We send a verification link to this address.")
+                uname = st.text_input("Username", placeholder="letters, numbers, underscore (3-30)")
+                pw1 = st.text_input("Password (min 8 characters)", type="password")
+                pw2 = st.text_input("Confirm password", type="password")
+                create = st.form_submit_button("Create account", type="primary")
+            if allowed_admin_emails():
+                st.caption("Admin accounts are limited to approved email addresses.")
+            if create:
+                errors = []
+                u, em = (uname or "").strip().lower(), (email or "").strip().lower()
+                if len((fname or "").strip()) < 3:
+                    errors.append("Enter your full name.")
+                if not EMAIL_RE.match(em):
+                    errors.append("Enter a valid email address.")
+                elif allowed_admin_emails() and em not in allowed_admin_emails():
+                    errors.append("This email address is not approved for admin access.")
+                if not ADMIN_USER_RE.match(u):
+                    errors.append("Username must be 3-30 characters: lowercase letters, numbers or underscore.")
+                if len(pw1 or "") < 8:
+                    errors.append("Password must be at least 8 characters.")
+                elif pw1 != pw2:
+                    errors.append("Passwords do not match.")
+                if errors:
+                    for msg in errors:
+                        st.error(msg)
+                else:
+                    with st.spinner("Sending verification email..."):
+                        err = start_admin_verification(em, fname.strip(), u, pw1)
+                    if err:
+                        st.error(err)
+                    else:
+                        st.session_state.pending_admin = u
+                        st.rerun()
+
+
+def admin_donor_cards_html(donors, show_phone):
+    cards = []
+    for d in donors:
+        phone = e(d["phone"]) if show_phone else e(mask_phone(d["phone"]))
+        avail = ('<span class="badge b-ok">Available</span>' if d["available"]
+                 else '<span class="badge b-gray">Not available</span>')
+        share = ('<span class="badge b-info">Contact shareable</span>' if d["consent_contact"]
+                 else '<span class="badge b-gray">Contact private</span>')
+        loc = e(d["city"]) + (f', {e(d["area"])}' if d["area"] else "")
+        cards.append(
+            f'<div class="dcard"><div class="bgbadge">{e(d["blood_group"])}</div><div>'
+            f'<div class="nm">{e(d["full_name"])}</div>'
+            f'<div class="meta">📍 {loc}<br>🗓️ Last donation: {e(d["last_donation"] or "Not provided")}'
+            f'<br>📞 {phone}<br>🕒 Registered: {e(d["created_at"] or "")}</div>'
+            f'<div>{avail}{share}</div></div></div>')
+    return '<div class="grid">' + "".join(cards) + "</div>"
+
+
+def page_admin():
+    page_header("🛡️", "Admin Portal", "Review donors, blood requests and platform activity.")
+    if not st.session_state.get("admin_user"):
+        admin_auth_view()
+        return
+    me = get_admin(st.session_state.admin_user)
+    if not me:
+        st.session_state.pop("admin_user", None)
+        st.rerun()
+    h1, h2, h3 = st.columns([4, 1.6, 1])
+    h1.markdown(f'<div class="reqbox"><div class="rt">Signed in as {e(me["full_name"])}</div>'
+                f'<div class="rm">@{e(me["username"])}</div></div>', unsafe_allow_html=True)
+    show_phone = h2.toggle("Show full phone numbers", value=False, key="adm_show_phone")
+    if h3.button("Log out", key="admin_logout"):
+        st.session_state.pop("admin_user", None)
+        st.rerun()
+
+    s = get_stats()
+    cols = st.columns(4)
+    for col, (icon, label, val) in zip(cols, [
+        ("🩸", "Total donors", s["total"]), ("✅", "Available donors", s["available"]),
+        ("🚨", "Active requests", s["active"]), ("🏁", "Completed", s["completed"])]):
+        col.markdown(f'<div class="mcard"><div class="ic">{icon}</div><div><div class="val">{val}</div>'
+                     f'<div class="lbl">{label}</div></div></div>', unsafe_allow_html=True)
+    st.write("")
+    t1, t2, t3, t4 = st.tabs(["Blood requests", "Donors", "Statistics", "Admin team"])
+
+    with t1:
+        f1, f2, f3 = st.columns([1.2, 1.2, 2])
+        f_status = f1.selectbox("Status", ["All"] + STATUSES, key="f_req_status")
+        f_bg = f2.selectbox("Blood group", ["All"] + BLOOD_GROUPS, key="f_req_bg")
+        f_q = f3.text_input("Search", placeholder="Request ID, name, hospital or city", key="f_req_q")
+        reqs = rows("SELECT * FROM requests ORDER BY flagged DESC, created_at DESC")
+        if f_status != "All":
+            reqs = [r for r in reqs if r["status"] == f_status]
+        if f_bg != "All":
+            reqs = [r for r in reqs if r["blood_group"] == f_bg]
+        if f_q.strip():
+            q = f_q.strip().lower()
+            reqs = [r for r in reqs if q in " ".join(str(r[k]) for k in
+                    ("request_id", "patient_name", "hospital", "city", "area")).lower()]
+        st.caption(f"{len(reqs)} request(s)")
+        limit = st.session_state.get("adm_req_n", 20)
+        if not reqs:
+            st.info("No blood requests match these filters.")
+        for r in reqs[:limit]:
+            r2 = dict(r)
+            if not show_phone:
+                r2["contact"] = mask_phone(r["contact"])
+            st.markdown(request_box_html(r2, show_contact=True), unsafe_allow_html=True)
+        if len(reqs) > limit:
+            st.button("Show more requests", key="more_req",
+                      on_click=lambda: st.session_state.update(adm_req_n=limit + 20))
+        if reqs:
+            labels = {r["request_id"]: f'{r["request_id"]} · {r["blood_group"]} · {r["hospital"]}' for r in reqs}
+            with st.form("admin_req_form"):
+                st.markdown("**Update a request**")
+                c1, c2, c3 = st.columns(3)
+                rid = c1.selectbox("Request", list(labels.keys()), format_func=lambda k: labels[k])
+                status = c2.selectbox("New status", STATUSES)
+                flag = c3.selectbox("Review flag", ["Keep as is", "Flag for review", "Clear flag"])
+                confirm_del = st.checkbox("I want to delete this request permanently")
+                a1, a2 = st.columns(2)
+                save = a1.form_submit_button("Save changes", type="primary")
+                delete = a2.form_submit_button("Delete request")
+            if save:
+                with db() as c:
+                    c.execute(
+                        "UPDATE requests SET status=%s, updated_at=%s WHERE request_id=%s",
+                        (status, now_str(), rid),
+                    )
+                    if flag != "Keep as is":
+                        c.execute(
+                            "UPDATE requests SET flagged=%s WHERE request_id=%s",
+                            (1 if flag.startswith("Flag") else 0, rid),
+                        )
+                st.rerun()
+            if delete:
+                if confirm_del:
+                    with db() as c:
+                        c.execute("DELETE FROM responses WHERE request_id=%s", (rid,))
+                        c.execute("DELETE FROM requests WHERE request_id=%s", (rid,))
+                    st.rerun()
+                else:
+                    st.warning("Tick the confirmation box to delete.")
+
+    with t2:
+        all_donors = rows("SELECT * FROM donors ORDER BY created_at DESC")
+        cities = sorted({d["city"] for d in all_donors})
+        f1, f2, f3, f4 = st.columns([1.1, 1.3, 1.2, 1.6])
+        d_bg = f1.selectbox("Blood group", ["All"] + BLOOD_GROUPS, key="f_don_bg")
+        d_city = f2.selectbox("City", ["All"] + cities, key="f_don_city")
+        d_av = f3.selectbox("Availability", ["All", "Available", "Not available"], key="f_don_av")
+        d_q = f4.text_input("Search name", key="f_don_q", placeholder="Donor name")
+        donors = all_donors
+        if d_bg != "All":
+            donors = [d for d in donors if d["blood_group"] == d_bg]
+        if d_city != "All":
+            donors = [d for d in donors if d["city"] == d_city]
+        if d_av != "All":
+            donors = [d for d in donors if bool(d["available"]) == (d_av == "Available")]
+        if d_q.strip():
+            donors = [d for d in donors if d_q.strip().lower() in d["full_name"].lower()]
+        st.caption(f"{len(donors)} donor(s)")
+        dlimit = st.session_state.get("adm_don_n", 24)
+        if donors:
+            st.markdown(admin_donor_cards_html(donors[:dlimit], show_phone), unsafe_allow_html=True)
+        else:
+            st.info("No donors match these filters.")
+        if len(donors) > dlimit:
+            st.button("Show more donors", key="more_don",
+                      on_click=lambda: st.session_state.update(adm_don_n=dlimit + 24))
+        if donors:
+            dl = {d["id"]: f'{d["full_name"]} · {d["blood_group"]} · {d["city"]}' for d in donors}
+            with st.form("admin_donor_form"):
+                st.markdown("**Manage a donor**")
+                c1, c2 = st.columns(2)
+                did = c1.selectbox("Donor", list(dl.keys()), format_func=lambda k: dl[k])
+                act = c2.selectbox("Action", ["Mark available", "Mark unavailable", "Delete donor"])
+                sure = st.checkbox("I confirm this action")
+                go_btn = st.form_submit_button("Apply", type="primary")
+            if go_btn:
+                if not sure:
+                    st.warning("Tick the confirmation box first.")
+                else:
+                    with db() as c:
+                        if act == "Delete donor":
+                            c.execute("DELETE FROM responses WHERE donor_id=%s", (did,))
+                            c.execute("DELETE FROM donors WHERE id=%s", (did,))
+                        else:
+                            c.execute(
+                                "UPDATE donors SET available=%s WHERE id=%s",
+                                (1 if act == "Mark available" else 0, did),
+                            )
+                    st.rerun()
+
+    with t3:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Donors by blood group**")
+            st.bar_chart(pd.DataFrame({"Donors": list(s["groups"].values())}, index=list(s["groups"].keys())),
+                         color="#C62828", height=260)
+        with c2:
+            st.markdown("**Requests by status**")
+            st.bar_chart(pd.DataFrame({"Requests": list(s["by_status"].values())}, index=list(s["by_status"].keys())),
+                         color="#1E40AF", height=260)
+
+    with t4:
+        admins = rows("SELECT * FROM admins ORDER BY id")
+        cards = []
+        for a in admins:
+            badge = ('<span class="badge b-ok">Verified</span>' if a["verified"]
+                     else '<span class="badge b-warn">Awaiting verification</span>')
+            you = '<span class="badge b-info">You</span>' if a["id"] == me["id"] else ""
+            cards.append(f'<div class="dcard"><div class="bgbadge">👤</div><div><div class="nm">{e(a["full_name"])}</div>'
+                         f'<div class="meta">@{e(a["username"])}<br>✉️ {e(mask_email(a["email"])) if a.get("email") else "No email"}'
+                         f'</div><div>{badge}{you}</div></div></div>')
+        st.markdown('<div class="grid">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+        st.write("")
+        c1, c2 = st.columns(2)
+        with c1:
+            with st.form("admin_pw_form"):
+                st.markdown("**Change my password**")
+                cur = st.text_input("Current password", type="password")
+                n1 = st.text_input("New password (min 8 characters)", type="password")
+                n2 = st.text_input("Confirm new password", type="password")
+                chg = st.form_submit_button("Change password", type="primary")
+            if chg:
+                if not verify_pin(cur, me["pw_hash"]):
+                    st.error("Current password is incorrect.")
+                elif len(n1) < 8 or n1 != n2:
+                    st.error("New password must be at least 8 characters and match the confirmation.")
+                else:
+                    with db() as c:
+                        c.execute("UPDATE admins SET pw_hash=%s WHERE id=%s", (hash_pin(n1), me["id"]))
+                    st.success("Password changed.")
+        with c2:
+            others = {a["id"]: f'{a["full_name"]} (@{a["username"]})' for a in admins if a["id"] != me["id"]}
+            with st.form("admin_del_form"):
+                st.markdown("**Remove another admin**")
+                if others:
+                    target = st.selectbox("Admin", list(others.keys()), format_func=lambda k: others[k])
+                else:
+                    target = None
+                    st.caption("No other admin accounts.")
+                rm = st.form_submit_button("Remove admin", disabled=not others)
+            if rm and target:
+                with db() as c:
+                    c.execute("DELETE FROM admins WHERE id=%s", (target,))
+                st.rerun()
+
+
+# ----------------------------------------------------------------------------
+# SIDEBAR + ROUTER
+# ----------------------------------------------------------------------------
+NAV = {
+    "home": "🏠  Home Dashboard",
+    "find": "🔍  Find Donors",
+    "ai": "🤖  AI Assistant",
+    "track": "📍  Track Request",
+    "portal": "👤  Donor Portal",
+    "admin": "🛡️  Admin Portal",
+}
+ROUTES = {
+    "home": page_home, "request": page_request, "donate": page_donate, "find": page_find,
+    "ai": page_ai, "track": page_track, "portal": page_portal, "admin": page_admin,
+}
+
+
+def sidebar():
+    with st.sidebar:
+        st.markdown(
+            '<div class="brand"><div class="logo">🩸</div><div><div class="bt">BloodConnect AI</div>'
+            '<div class="bs">Pakistan</div></div></div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown('<div class="side-label">QUICK ACTIONS</div>', unsafe_allow_html=True)
+        with st.container(key="cta_request"):
+            st.button("🩸  Request Blood", key="btn_request", on_click=go, args=("request",))
+        with st.container(key="cta_donate"):
+            st.button("🤝  Become a Donor", key="btn_donate", on_click=go, args=("donate",))
+        st.markdown('<div class="side-label">MENU</div>', unsafe_allow_html=True)
+        for key, label in NAV.items():
+            st.button(label, key=f"nav_{key}", on_click=go, args=(key,),
+                      type="primary" if st.session_state.page == key else "secondary")
+        st.markdown(
+            '<div class="side-foot">In an emergency, also contact the hospital or nearest blood bank directly. '
+            'This platform does not guarantee blood availability.</div>',
+            unsafe_allow_html=True,
+        )
+
+
+def main():
+    init_db()
+    inject_css()
+    if "page" not in st.session_state:
+        st.session_state.page = "home"
+    sidebar()
+    token = st.query_params.get("verify")
+    if token:
+        page_verify(token)
+        return
+    ROUTES.get(st.session_state.page, page_home)()
+
+
+main()
