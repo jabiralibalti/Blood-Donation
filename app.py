@@ -1,11 +1,12 @@
 """
 BloodConnect AI – Pakistan
 AI-powered blood donation & donor matching platform
-Stack: Python, Streamlit, Groq API (tool calling), SQLite, Pandas
+Stack: Python, Streamlit, Groq API (tool calling), Supabase (PostgreSQL), Pandas
 
 Run locally:   streamlit run app.py
 Secrets (Streamlit Cloud -> App settings -> Secrets, or .streamlit/secrets.toml):
     GROQ_API_KEY   = "gsk_..."
+    DATABASE_URL   = "postgresql://postgres.xxxx:PASSWORD@aws-0-xx.pooler.supabase.com:5432/postgres"
     APP_URL        = "https://your-app-name.streamlit.app"   # used in the verification email link
     SMTP_HOST      = "smtp.gmail.com"
     SMTP_PORT      = "587"
@@ -22,13 +23,15 @@ import os
 import re
 import secrets as pysecrets
 import smtplib
-import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from email.message import EmailMessage
 
 import pandas as pd
+import psycopg2
 import streamlit as st
+from psycopg2 import pool as pg_pool
 
 try:
     from groq import Groq
@@ -53,7 +56,6 @@ st.set_page_config(
 # ----------------------------------------------------------------------------
 # CONSTANTS
 # ----------------------------------------------------------------------------
-DB_PATH = os.getenv("BLOODCONNECT_DB", "bloodconnect.db")
 DEFAULT_MODEL = "openai/gpt-oss-20b"
 
 BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"]
@@ -178,37 +180,95 @@ def verify_pin(pin, stored):
 
 
 # ----------------------------------------------------------------------------
-# DATABASE
+# DATABASE  (Supabase = PostgreSQL, accessed with psycopg2 + connection pool)
 # ----------------------------------------------------------------------------
+@st.cache_resource
+def get_pool():
+    """One shared connection pool for the whole app (re-used across reruns)."""
+    return pg_pool.ThreadedConnectionPool(
+        1, 5,
+        dsn=str(get_secret("DATABASE_URL")),
+        sslmode="require",
+        connect_timeout=10,
+        keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=5,
+    )
+
+
+_last_used = {}
+
+
+def _checkout(pool):
+    """Take a connection from the pool; replace it if it went stale."""
+    conn = pool.getconn()
+    try:
+        if conn.closed:
+            raise psycopg2.InterfaceError("closed")
+        if time.time() - _last_used.get(id(conn), 0) > 30:  # idle for a while: ping it
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+            conn.rollback()
+    except Exception:
+        pool.putconn(conn, close=True)
+        conn = pool.getconn()
+    return conn
+
+
+class _Conn:
+    """Small wrapper so the rest of the app can keep writing '?' placeholders."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def execute(self, sql, params=None):
+        cur = self.raw.cursor()
+        cur.execute(sql.replace("?", "%s"), tuple(params) if params else None)
+        return cur
+
+
 @contextmanager
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
+    pool = get_pool()
+    raw = _checkout(pool)
     try:
-        yield conn
-        conn.commit()
+        yield _Conn(raw)
+        raw.commit()
+    except Exception:
+        try:
+            raw.rollback()
+        except Exception:
+            pass
+        raise
     finally:
-        conn.close()
+        _last_used[id(raw)] = time.time()
+        try:
+            pool.putconn(raw)
+        except Exception:
+            pass
 
 
 def rows(sql, params=()):
     with db() as c:
-        return [dict(r) for r in c.execute(sql, params).fetchall()]
+        cur = c.execute(sql, params)
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
 def one(sql, params=()):
     with db() as c:
-        r = c.execute(sql, params).fetchone()
-        return dict(r) if r else None
+        cur = c.execute(sql, params)
+        r = cur.fetchone()
+        if not r:
+            return None
+        return dict(zip([d[0] for d in cur.description], r))
 
 
 @st.cache_resource
 def init_db():
     with db() as c:
-        c.executescript(
+        c.execute(
             """
             CREATE TABLE IF NOT EXISTS donors (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 full_name TEXT NOT NULL,
                 blood_group TEXT NOT NULL,
                 city TEXT NOT NULL,
@@ -238,7 +298,7 @@ def init_db():
                 updated_at TEXT
             );
             CREATE TABLE IF NOT EXISTS admins (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 username TEXT NOT NULL UNIQUE,
                 full_name TEXT NOT NULL,
                 pw_hash TEXT NOT NULL,
@@ -249,25 +309,26 @@ def init_db():
                 verify_expires TEXT
             );
             CREATE TABLE IF NOT EXISTS responses (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id SERIAL PRIMARY KEY,
                 request_id TEXT NOT NULL,
                 donor_id INTEGER NOT NULL,
                 response TEXT NOT NULL,
                 created_at TEXT,
                 UNIQUE(request_id, donor_id)
             );
+            CREATE INDEX IF NOT EXISTS idx_donors_bg_city ON donors(blood_group, city);
+            CREATE INDEX IF NOT EXISTS idx_requests_status ON requests(status);
+            CREATE INDEX IF NOT EXISTS idx_requests_contact ON requests(contact);
+            CREATE INDEX IF NOT EXISTS idx_admins_verify ON admins(verify_hash);
+
+            -- Security: block Supabase's public REST API (anon key) from reading these tables.
+            -- This app connects with the database password, which is not affected by RLS.
+            ALTER TABLE donors    ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE requests  ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE admins    ENABLE ROW LEVEL SECURITY;
+            ALTER TABLE responses ENABLE ROW LEVEL SECURITY;
             """
         )
-        cols = {r[1] for r in c.execute("PRAGMA table_info(admins)")}
-        for col, ddl in (("email", "TEXT"), ("verified", "INTEGER NOT NULL DEFAULT 1"),
-                         ("verify_hash", "TEXT"), ("verify_expires", "TEXT")):
-            if col not in cols:
-                c.execute(f"ALTER TABLE admins ADD COLUMN {col} {ddl}")
-        # Remove sample donors created by older versions of this app (real data only).
-        demo_phones = [f"0300000000{i}" for i in range(1, 10)] + ["03000000010", "03000000011", "03000000012"]
-        ph = ",".join("?" * len(demo_phones))
-        c.execute(f"DELETE FROM responses WHERE donor_id IN (SELECT id FROM donors WHERE phone IN ({ph}))", demo_phones)
-        c.execute(f"DELETE FROM donors WHERE phone IN ({ph})", demo_phones)
     return True
 
 
@@ -277,12 +338,12 @@ def register_donor(name, bg, city, area, phone, last_donation, available, consen
         with db() as c:
             cur = c.execute(
                 "INSERT INTO donors(full_name,blood_group,city,area,phone,last_donation,available,"
-                "consent_data,consent_contact,pin_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "consent_data,consent_contact,pin_hash,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
                 (name, bg, city, area, phone, last_donation, int(available), 1,
                  int(consent_contact), hash_pin(pin), now_str()),
             )
-            return cur.lastrowid, None
-    except sqlite3.IntegrityError:
+            return cur.fetchone()[0], None
+    except psycopg2.IntegrityError:
         return None, "This mobile number is already registered as a donor."
 
 
@@ -346,7 +407,8 @@ def set_request_status(rid, status):
 def respond_to_request(rid, donor_id, response):
     with db() as c:
         c.execute(
-            "INSERT OR REPLACE INTO responses(request_id,donor_id,response,created_at) VALUES (?,?,?,?)",
+            "INSERT INTO responses(request_id,donor_id,response,created_at) VALUES (?,?,?,?) "
+            "ON CONFLICT (request_id, donor_id) DO UPDATE SET response=EXCLUDED.response, created_at=EXCLUDED.created_at",
             (rid, donor_id, response, now_str()),
         )
         if response == "Accepted":
@@ -365,8 +427,8 @@ def get_stats():
             "SELECT COUNT(*) FROM requests WHERE status IN ('Pending','Donor Contacted','Accepted')"
         ).fetchone()[0]
         done = c.execute("SELECT COUNT(*) FROM requests WHERE status='Completed'").fetchone()[0]
-        groups = {r[0]: r[1] for r in c.execute("SELECT blood_group, COUNT(*) FROM donors GROUP BY blood_group")}
-        by_status = {r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM requests GROUP BY status")}
+        groups = {r[0]: r[1] for r in c.execute("SELECT blood_group, COUNT(*) FROM donors GROUP BY blood_group").fetchall()}
+        by_status = {r[0]: r[1] for r in c.execute("SELECT status, COUNT(*) FROM requests GROUP BY status").fetchall()}
     return {
         "total": total, "available": avail, "active": active, "completed": done,
         "groups": {g: groups.get(g, 0) for g in BLOOD_GROUPS},
@@ -1062,7 +1124,7 @@ def execute_tool(name, raw_args, ctx):
             req = get_request(args.get("request_id", ""))
             if not req:
                 return {"found": False, "message": "No request found with this ID."}
-            accepted = one("SELECT COUNT(*) n FROM responses WHERE request_id=? AND response='Accepted'",
+            accepted = one("SELECT COUNT(*) AS n FROM responses WHERE request_id=? AND response='Accepted'",
                            (req["request_id"],))["n"]
             return {"found": True, "request_id": req["request_id"], "status": req["status"],
                     "blood_group": req["blood_group"], "hospital": req["hospital"], "city": req["city"],
@@ -1206,7 +1268,7 @@ def page_track():
     if not req:
         st.error("No request found with this ID. Please check it and try again.")
         return
-    accepted = one("SELECT COUNT(*) n FROM responses WHERE request_id=? AND response='Accepted'", (req["request_id"],))["n"]
+    accepted = one("SELECT COUNT(*) AS n FROM responses WHERE request_id=? AND response='Accepted'", (req["request_id"],))["n"]
     st.markdown(request_box_html(req, show_contact=True), unsafe_allow_html=True)
     st.markdown(status_timeline(req["status"]), unsafe_allow_html=True)
     if accepted:
@@ -1835,8 +1897,17 @@ def sidebar():
 
 
 def main():
-    init_db()
     inject_css()
+    if not get_secret("DATABASE_URL"):
+        st.error("Database is not configured. Add `DATABASE_URL` (your Supabase connection string) "
+                 "in Streamlit Secrets, then reboot the app.")
+        st.stop()
+    try:
+        init_db()
+    except Exception as exc:
+        st.error(f"Could not connect to the Supabase database ({type(exc).__name__}). "
+                 "Check `DATABASE_URL` in Secrets (use the Session pooler string and a correctly encoded password).")
+        st.stop()
     if "page" not in st.session_state:
         st.session_state.page = "home"
     sidebar()
